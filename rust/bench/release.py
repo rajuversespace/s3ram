@@ -7,6 +7,8 @@
     uv run bench/release.py --ram-only     # re-measure the real-RAM yardstick, re-render RELEASES.md
     uv run bench/release.py --remeasure    # re-run every release with today's harness (like with like)
 
+Refuses to run on battery power or on a busy machine (numbers would be noise); --force overrides.
+
 1. Checks: cargo fmt --check, cargo clippy -D warnings, cargo test (live endpoint).
 2. Builds the benchmark harness against the working tree and against every release tag; all use
    the current harness, so they are measured the same way.
@@ -100,9 +102,24 @@ def release_tags() -> list[str]:
     return sorted(sh("git", "tag", "--list", "rust-v*", cwd=REPO).split(), key=version_key)
 
 
+def quiet_machine() -> None:
+    """Refuse to benchmark when the numbers would be noise: on battery (macOS throttles the CPU)
+    or with the machine already busy. Override with --force."""
+    if "--force" in sys.argv:
+        return
+    power = subprocess.run(["pmset", "-g", "batt"], check=False, capture_output=True, text=True).stdout
+    if "Battery Power" in power:
+        sys.exit("refusing to benchmark on battery power (CPU is throttled): plug in, or pass --force")
+    load = os.getloadavg()[0]
+    limit = (os.cpu_count() or 8) / 4
+    if load > limit:
+        sys.exit(f"refusing to benchmark: 1-minute load {load:.1f} > {limit:.0f}; wait for a quiet machine, or pass --force")
+
+
 def remeasure(rounds: int, endpoint: str) -> None:
     """Re-run every release with today's harness, interleaved, plus real RAM in the same session,
     so the tables compare like with like. Each release keeps its at-release numbers too."""
+    quiet_machine()
     tags = release_tags()
     harness_rev = sh("git", "rev-parse", "--short", "HEAD", cwd=REPO).strip()
     scratch = Path(tempfile.mkdtemp(prefix="s3ram-remeasure-"))
@@ -243,6 +260,7 @@ def main() -> int:
     if f"rust-v{version}" in olds:
         sys.exit(f"rust-v{version} already released")
 
+    quiet_machine()
     print("1. checks: fmt, clippy, tests")
     for root in (RUST, HARNESS):
         sh("cargo", "fmt", "--check", cwd=root)
