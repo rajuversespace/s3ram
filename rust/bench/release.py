@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from pr_check import source_hash
@@ -277,6 +278,15 @@ def tree(ref: str) -> str:
     return sh("git", "rev-parse", f"{ref}:rust/src", cwd=REPO).strip()
 
 
+def check_baselines(olds: list[str], check: bool, tree_of: Callable[[str], str]) -> list[str]:
+    """Every release, plus main in --check mode when main holds unreleased library code
+    that differs from the candidate (comparing the candidate against itself can never pass)."""
+    baselines = list(olds)
+    if check and olds and tree_of("main") not in (tree_of(olds[-1]), tree_of("HEAD")):
+        baselines.append("main")  # merged but not yet released work must not regress either
+    return baselines
+
+
 def main() -> int:
     if sys.argv[1] == "--tag":
         return tag(sys.argv[2])
@@ -303,9 +313,7 @@ def main() -> int:
     base = olds[-1] if olds else None
     if f"rust-v{version}" in olds:
         sys.exit(f"rust-v{version} already released")
-    baselines = list(olds)
-    if check and base and tree("main") != tree(base):
-        baselines.append("main")  # merged but not yet released work must not regress either
+    baselines = check_baselines(olds, check, tree)
 
     quiet_machine()
     print("1. checks: fmt, clippy, tests")
