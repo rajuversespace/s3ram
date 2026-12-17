@@ -43,6 +43,9 @@ pub struct PagedRam {
     key: String,
     upload: String,
     pub page_size: usize,
+    /// `page_size` is a power of two: page = addr >> shift, offset = addr & mask (no division).
+    page_shift: u32,
+    page_mask: usize,
     pub size: usize,
     slots: Vec<Slot>,
     resident: usize,
@@ -108,6 +111,10 @@ impl PagedRam {
         page_size: usize,
         capacity: usize,
     ) -> Result<Self> {
+        assert!(
+            page_size.is_power_of_two(),
+            "page size must be a power of two"
+        );
         let pages = size.div_ceil(page_size);
         assert!(
             pages <= 10_000,
@@ -130,6 +137,8 @@ impl PagedRam {
             key: key.into(),
             upload,
             page_size,
+            page_shift: page_size.trailing_zeros(),
+            page_mask: page_size - 1,
             size,
             slots,
             resident: 0,
@@ -147,22 +156,15 @@ impl PagedRam {
         self.page_size.min(self.size - page * self.page_size)
     }
 
-    /// Hand page `page`'s current bytes to the background uploaders (a partial page is merged
-    /// with the stored part there).
-    fn submit(&self, page: usize) -> Result<()> {
-        let slot = &self.slots[page];
-        match (&slot.data, &slot.partial) {
-            (Some(data), _) => self.wb.submit(page, Arc::from(&data[..]), None),
-            (None, Some(p)) => self.wb.submit(
-                page,
-                Arc::from(&p.data[..]),
-                Some((p.valid.clone(), slot.stored)),
-            ),
-            (None, None) => unreachable!("only a resident page is submitted"),
-        }
+    /// Queue `buf` as page `page`'s bytes for upload; `partial` carries the valid ranges of a
+    /// page written without being fetched (merged with the stored part by the uploader).
+    fn submit(&self, page: usize, buf: Vec<u8>, partial: Option<Ranges>) -> Result<()> {
+        let merge = partial.map(|ranges| (ranges, self.slots[page].stored));
+        self.wb.submit(page, Arc::new(buf), merge)
     }
 
-    /// Evict the `n` least recently used pages; dirty ones go to the background uploaders.
+    /// Evict the `n` least recently used pages; dirty ones go to the background uploaders,
+    /// their buffers moved, not copied.
     fn evict(&mut self, n: usize) -> Result<()> {
         let mut resident: Vec<usize> = (0..self.slots.len())
             .filter(|&p| self.slots[p].resident())
@@ -170,13 +172,20 @@ impl PagedRam {
         resident.sort_unstable_by_key(|&p| self.slots[p].used);
         resident.truncate(n);
         for p in resident {
+            let data = self.slots[p].data.take();
+            let partial = self.slots[p].partial.take();
             if self.slots[p].dirty {
-                self.submit(p)?;
+                match (data, partial) {
+                    (Some(d), _) => self.submit(p, d.into_vec(), None)?,
+                    (None, Some(part)) => {
+                        let Partial { data, valid } = *part;
+                        self.submit(p, data.into_vec(), Some(valid))?;
+                    }
+                    (None, None) => unreachable!("a resident page"),
+                }
                 self.slots[p].dirty = false;
                 self.slots[p].stored = true;
             }
-            self.slots[p].data = None;
-            self.slots[p].partial = None;
             self.resident -= 1;
         }
         Ok(())
@@ -259,7 +268,7 @@ impl PagedRam {
         assert!(addr + out.len() <= self.size, "read past the end");
         let mut done = 0;
         while done < out.len() {
-            let (page, off) = (addr / self.page_size, addr % self.page_size);
+            let (page, off) = (addr >> self.page_shift, addr & self.page_mask);
             let take = (out.len() - done).min(self.page_size - off);
             let dst = &mut out[done..done + take];
             // Fast path: the page is resident and whole.
@@ -326,7 +335,7 @@ impl PagedRam {
         assert!(addr + data.len() <= self.size, "write past the end");
         let mut done = 0;
         while done < data.len() {
-            let (page, off) = (addr / self.page_size, addr % self.page_size);
+            let (page, off) = (addr >> self.page_shift, addr & self.page_mask);
             let take = (data.len() - done).min(self.page_size - off);
             let src = &data[done..done + take];
             // Fast path: the page is resident and whole.
@@ -386,7 +395,13 @@ impl PagedRam {
     pub fn flush(&mut self) -> Result<()> {
         for p in 0..self.slots.len() {
             if self.slots[p].dirty {
-                self.submit(p)?;
+                // The page stays resident, so its bytes are copied.
+                let (buf, partial) = match (&self.slots[p].data, &self.slots[p].partial) {
+                    (Some(d), _) => (d.to_vec(), None),
+                    (None, Some(part)) => (part.data.to_vec(), Some(part.valid.clone())),
+                    (None, None) => unreachable!("dirty is resident"),
+                };
+                self.submit(p, buf, partial)?;
                 self.slots[p].dirty = false;
                 self.slots[p].stored = true;
             }

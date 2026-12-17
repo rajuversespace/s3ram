@@ -7,9 +7,10 @@ RAM disk, syncs off), loopback, Apple M5 Max; 256 MiB RAM, 1 MiB pages, 64 cache
 
 | version | date | seq_write ↑ (MiB/s) | cold_seq_read ↑ (MiB/s) | cold_4k_p50 ↓ (us) | cold_4k_p99 ↓ (us) | mixed_4k ↓ (us/op) | hot_read_1b ↓ (ns/op) | hot_write_1b ↓ (ns/op) | hot_copy_1mib ↑ (GiB/s) | evict_write_p50 ↓ (us) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **real RAM** | 2026-12-17 | **62164.21** | **29136.16** | **0.46** | **2.83** | **0.63** | **7.21** | **2.31** | **68.16** | **0.04** |
+| **real RAM** | 2026-12-17 | **64462.65** | **29282.24** | **0.46** | **0.79** | **0.65** | **6.77** | **2.22** | **69.94** | **0.04** |
 | 0.1.0 *Escape Velocity 11.2* | 2026-12-17 | 700.10 | 2482.77 | 411.21 | 493.83 | 463.04 | 4.95 | 4.76 | 70.00 | 926.46 |
 | 0.2.0 *Gravity 9.81* | 2026-12-17 | 699.73 | 2466.33 | 422.62 | 624.12 | 459.33 | 5.33 | 2.94 | 68.45 | 40.54 |
+| 0.3.0 *Light Speed 299792* | 2026-12-17 | 699.88 | 2454.52 | 417.12 | 514.33 | 472.70 | 11.10 | 4.62 | 68.64 | 14.75 |
 
 ## Compared with real RAM
 
@@ -18,7 +19,8 @@ Real RAM's "cold" is a read after the CPU caches were flushed. Timer resolution 
 
 | version | seq_write | cold_seq_read | cold_4k_p50 | cold_4k_p99 | mixed_4k | hot_read_1b | hot_write_1b | hot_copy_1mib | evict_write_p50 |
 |---|---|---|---|---|---|---|---|---|---|
-| 0.1.0 *Escape Velocity 11.2* | 89x | 12x | 896x | 174x | 737x | 0.7x | 2.1x | 1.0x | 22,597x |
-| 0.2.0 *Gravity 9.81* | 89x | 12x | 921x | 220x | 731x | 0.7x | 1.3x | 1.0x | 989x |
+| 0.1.0 *Escape Velocity 11.2* | 92x | 12x | 898x | 624x | 716x | 0.7x | 2.1x | 1.0x | 22,597x |
+| 0.2.0 *Gravity 9.81* | 92x | 12x | 923x | 789x | 711x | 0.8x | 1.3x | 1.0x | 989x |
+| 0.3.0 *Light Speed 299792* | 92x | 12x | 911x | 650x | 731x | 1.6x | 2.1x | 1.0x | 360x |
 
 Each release's head-to-head numbers against its base are in `bench/releases/<version>.json`.

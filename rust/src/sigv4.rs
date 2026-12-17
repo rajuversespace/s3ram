@@ -2,6 +2,7 @@
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -10,6 +11,8 @@ pub struct Signer {
     access: String,
     secret: String,
     region: String,
+    /// The signing key for one date: four HMACs, the same for every request that day.
+    key: Mutex<Option<(String, Vec<u8>)>>,
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -67,6 +70,7 @@ impl Signer {
             access: access.into(),
             secret: secret.into(),
             region: region.into(),
+            key: Mutex::new(None),
         }
     }
 
@@ -89,10 +93,20 @@ impl Signer {
             "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
             hex::encode(Sha256::digest(canonical.as_bytes()))
         );
-        let k = hmac(format!("AWS4{}", self.secret).as_bytes(), date.as_bytes());
-        let k = hmac(&k, self.region.as_bytes());
-        let k = hmac(&k, b"s3");
-        let k = hmac(&k, b"aws4_request");
+        let k = {
+            let mut cached = self.key.lock().expect("key");
+            match &*cached {
+                Some((d, k)) if *d == date => k.clone(),
+                _ => {
+                    let k = hmac(format!("AWS4{}", self.secret).as_bytes(), date.as_bytes());
+                    let k = hmac(&k, self.region.as_bytes());
+                    let k = hmac(&k, b"s3");
+                    let k = hmac(&k, b"aws4_request");
+                    *cached = Some((date.clone(), k.clone()));
+                    k
+                }
+            }
+        };
         let signature = hex::encode(hmac(&k, to_sign.as_bytes()));
         vec![
             ("x-amz-date", amz_date),

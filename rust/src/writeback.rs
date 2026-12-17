@@ -15,8 +15,11 @@ use std::thread::JoinHandle;
 /// Byte ranges `[start, end)` of a page that hold written data; the rest must come from storage.
 pub type Ranges = Vec<(usize, usize)>;
 
+/// A page's bytes, shared without copying: an evicted page's buffer is moved in as is.
+pub type PageBuf = Arc<Vec<u8>>;
+
 enum Inflight {
-    Ready(Arc<[u8]>),
+    Ready(PageBuf),
     Merging,
 }
 
@@ -32,7 +35,7 @@ struct Shared {
 
 struct Job {
     page: usize,
-    data: Arc<[u8]>,
+    data: PageBuf,
     /// `Some((ranges, stored))`: only `ranges` of `data` are valid; merge them over the stored
     /// part (zeros when `stored` is false) before uploading.
     merge: Option<(Ranges, bool)>,
@@ -64,7 +67,7 @@ fn upload(s3: &S3, key: &str, upload_id: &str, shared: &Shared, job: Job) -> Res
             };
             base.resize(job.data.len(), 0);
             overlay(&mut base, &job.data, &ranges);
-            let merged: Arc<[u8]> = Arc::from(base);
+            let merged: PageBuf = Arc::new(base);
             let mut state = shared.state.lock().expect("state");
             state
                 .inflight
@@ -128,12 +131,7 @@ impl WriteBack {
 
     /// Queue page `page` for upload; see [`Job::merge`]. Waits while that page is still
     /// uploading or the queue is full.
-    pub fn submit(
-        &self,
-        page: usize,
-        data: Arc<[u8]>,
-        merge: Option<(Ranges, bool)>,
-    ) -> Result<()> {
+    pub fn submit(&self, page: usize, data: PageBuf, merge: Option<(Ranges, bool)>) -> Result<()> {
         let mut state = self.shared.state.lock().expect("state");
         while state.inflight.contains_key(&page) || state.inflight.len() >= self.max_inflight {
             state = self.shared.done.wait(state).expect("state");
@@ -157,7 +155,7 @@ impl WriteBack {
     }
 
     /// The full bytes of `page` if an upload of it is in flight (waits out a merge).
-    pub fn get(&self, page: usize) -> Option<Arc<[u8]>> {
+    pub fn get(&self, page: usize) -> Option<PageBuf> {
         let mut state = self.shared.state.lock().expect("state");
         loop {
             match state.inflight.get(&page) {
