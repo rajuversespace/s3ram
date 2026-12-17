@@ -35,6 +35,26 @@ HARNESS = RUST / "bench" / "harness"
 RELEASES = RUST / "bench" / "releases"
 AUTHOR = ["-c", "user.name=rajuversespace", "-c", "user.email=246842698+rajuversespace@users.noreply.github.com"]
 
+# Release codenames, used in order; each pairs a sci-fi idea with its real number.
+CODENAMES = [
+    "Escape Velocity 11.2",  # km/s to leave Earth
+    "Gravity 9.81",  # m/s^2 at Earth's surface
+    "Light Speed 299792",  # km/s in vacuum
+    "Event Horizon 2.95",  # km, Schwarzschild radius of the Sun
+    "Orbital Velocity 7.8",  # km/s in low Earth orbit
+    "Warp Factor 9.975",
+    "Lagrange Point 1.5",  # million km from Earth to L2
+    "Planck 6.626",  # x 10^-34 J s
+    "Hubble Constant 70",  # km/s/Mpc
+    "Neutron Star 1.4",  # solar masses, Chandrasekhar limit
+    "Kuiper Belt 30",  # AU, inner edge
+    "Cosmic Background 2.725",  # kelvin
+    "Dark Energy 68",  # percent of the universe
+    "Parsec 3.26",  # light years
+    "Alpha Centauri 4.37",  # light years
+    "Oort Cloud 100000",  # AU
+]
+
 METRICS = [  # name, unit, higher_is_better, tolerance
     ("seq_write", "MiB/s", True, 0.10),
     ("cold_seq_read", "MiB/s", True, 0.10),
@@ -57,6 +77,14 @@ def sh(*cmd: str, cwd: Path = RUST, env: dict[str, str] | None = None) -> str:
 
 def opt(name: str, default: str) -> str:
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+
+
+def next_codename() -> str:
+    used = {json.loads(p.read_text()).get("codename") for p in RELEASES.glob("*.json")}
+    free = [c for c in CODENAMES if c not in used]
+    if not free:
+        sys.exit("out of codenames: add more to CODENAMES")
+    return free[0]
 
 
 def last_release() -> str | None:
@@ -92,6 +120,10 @@ def times_ram(value: float, ram: float, higher: bool) -> str:
     return f"{ratio:,.0f}x" if ratio >= 10 else f"{ratio:.1f}x"
 
 
+def label(record: dict) -> str:
+    return f"{record['version']} *{record['codename']}*" if record.get("codename") else record["version"]
+
+
 def render_releases() -> None:
     rows = sorted((json.loads(p.read_text()) for p in RELEASES.glob("*.json")), key=lambda r: [int(x) for x in r["version"].split(".")])
     head = "| version | date | " + " | ".join(f"{k} {'↑' if hi else '↓'} ({u})" for k, u, hi, _ in METRICS) + " |"
@@ -112,7 +144,7 @@ def render_releases() -> None:
     if ram:
         lines.append(f"| **real RAM** | {ram['date']} | " + " | ".join(f"**{ram['metrics'][k]:.2f}**" for k, *_ in METRICS) + " |")
     for r in rows:
-        lines.append(f"| {r['version']} | {r['date']} | " + " | ".join(f"{r['metrics'][k]:.2f}" for k, *_ in METRICS) + " |")
+        lines.append(f"| {label(r)} | {r['date']} | " + " | ".join(f"{r['metrics'][k]:.2f}" for k, *_ in METRICS) + " |")
     if ram:
         lines += [
             "",
@@ -126,7 +158,7 @@ def render_releases() -> None:
         ]
         for r in rows:
             lines.append(
-                f"| {r['version']} | " + " | ".join(times_ram(r["metrics"][k], ram["metrics"][k], hi) for k, _, hi, _ in METRICS) + " |"
+                f"| {label(r)} | " + " | ".join(times_ram(r["metrics"][k], ram["metrics"][k], hi) for k, _, hi, _ in METRICS) + " |"
             )
     lines += ["", "Each release's head-to-head numbers against its base are in `bench/releases/<version>.json`.", ""]
     (RUST / "RELEASES.md").write_text("\n".join(lines))
@@ -179,7 +211,15 @@ def main() -> int:
         shutil.rmtree(scratch, ignore_errors=True)
 
     b = {k: statistics.median(r[k] for r in b_runs) for k, *_ in METRICS}
-    record: dict = {"version": version, "date": datetime.date.today().isoformat(), "base": base, "metrics": b, "ram": ram}
+    codename = next_codename()
+    record: dict = {
+        "version": version,
+        "codename": codename,
+        "date": datetime.date.today().isoformat(),
+        "base": base,
+        "metrics": b,
+        "ram": ram,
+    }
     print("4. QA rule: none worse, at least one better")
     if a_runs:
         a = {k: statistics.median(r[k] for r in a_runs) for k, *_ in METRICS}
@@ -208,9 +248,9 @@ def main() -> int:
     cargo.write_text(re.sub(r'(?m)^version = "[^"]+"', f'version = "{version}"', cargo.read_text(), count=1))
     sh("cargo", "check", "--quiet")
     sh("git", "add", "rust", cwd=REPO)
-    sh("git", *AUTHOR, "commit", "--quiet", "-m", f"release(rust): v{version}", cwd=REPO)
-    sh("git", *AUTHOR, "tag", "-a", f"rust-v{version}", "-m", f"s3ram rust v{version}", cwd=REPO)
-    print(f"   tagged rust-v{version} (local; not pushed)")
+    sh("git", *AUTHOR, "commit", "--quiet", "-m", f'release(rust): v{version} "{codename}"', cwd=REPO)
+    sh("git", *AUTHOR, "tag", "-a", f"rust-v{version}", "-m", f's3ram rust v{version} "{codename}"', cwd=REPO)
+    print(f'   tagged rust-v{version} "{codename}" (local; not pushed)')
     return 0
 
 
