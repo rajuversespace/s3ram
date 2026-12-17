@@ -13,7 +13,8 @@ permissions:
   contents: read
 
 env:
-  # RustFS with the GetPart operation (rustfs/rustfs#10195), pinned.
+  # RustFS with the GetPart operation (rustfs/rustfs#10195), pinned. The RustFS bump workflow
+  # moves this line by pull request once the new commit is measured no slower.
   RUSTFS_REPO: rajuversespace/rustfs
   RUSTFS_SHA: ad5b02ed79875cb063ba2bd647f106291a321f60
   S3RAM_ENDPOINT: http://127.0.0.1:9102
@@ -27,35 +28,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: RustFS binary (cached per pinned commit)
-        id: cache
-        uses: actions/cache@v4
+      - name: RustFS (pinned commit, built once per commit, data on tmpfs)
+        uses: ./.github/actions/rustfs
         with:
-          path: ~/rustfs-bin
-          key: rustfs-${{ runner.os }}-${{ env.RUSTFS_SHA }}
-
-      - name: Build RustFS from source
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential pkg-config cmake clang protobuf-compiler libssl-dev
-          git init -q ~/rustfs-src && cd ~/rustfs-src
-          git fetch -q --depth 1 "https://github.com/$RUSTFS_REPO" "$RUSTFS_SHA"
-          git checkout -q FETCH_HEAD
-          cargo build --release --locked -p rustfs --bin rustfs
-          mkdir -p ~/rustfs-bin && cp target/release/rustfs ~/rustfs-bin/
-
-      - name: Start RustFS (data on tmpfs)
-        env:
-          RUSTFS_ACCESS_KEY: rfsdemo
-          RUSTFS_SECRET_KEY: rfsdemo-secret-key
-          RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
-          RUSTFS_DRIVE_SYNC_ENABLE: "false"
-        run: |
-          mkdir -p /dev/shm/rustfs
-          nohup ~/rustfs-bin/rustfs --address 127.0.0.1:9102 /dev/shm/rustfs > ~/rustfs.log 2>&1 &
-          for i in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:9102 && exit 0; sleep 1; done
-          cat ~/rustfs.log; exit 1
+          repo: ${{ env.RUSTFS_REPO }}
+          sha: ${{ env.RUSTFS_SHA }}
+          port: "9102"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -95,4 +73,4 @@ jobs:
 
       - name: RustFS log on failure
         if: failure()
-        run: tail -100 ~/rustfs.log
+        run: tail -100 ~/rustfs-9102.log

@@ -35,3 +35,5 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uvx ruff check .
       - run: uvx ruff format --check .
+      - name: Unit tests (stdlib)
+        run: python3 -m unittest discover -s rust/bench -p "test_*.py" -v

@@ -1,0 +1,197 @@
+name: RustFS bump
+
+# Daily: if the RustFS fork branch moved past the commit pinned in metrics.yml, build both
+# commits, A/B them with the same s3ram build (bench/server_ab.py: no server-bound metric worse
+# beyond its margin), and on pass open a pull request that moves the pin.
+# Job `ab` builds and runs untrusted RustFS code and sees no secrets. Job `pr` runs on a fresh
+# runner, only edits the pin and opens the pull request. Pull requests opened with GITHUB_TOKEN
+# do not trigger the required checks, so `pr` needs secret S3RAM_BOT_TOKEN (fine-grained PAT:
+# contents, pull requests and workflows write); without it the run stops after the A/B.
+# A commit that failed the A/B is not re-measured on schedule (noise must not pass it on a retry);
+# a manual run measures it again. Only a rule failure is remembered (not a build error or crash),
+# and the marker is a cache entry: GitHub evicts it after 7 days unused, so a failed commit may be
+# re-measured about weekly. The verdict comes from the job that ran the candidate RustFS code, so
+# it is advisory: the bump pull request still needs the Metrics check and a human merge.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: RustFS fork branch (default feat/get-part-handler)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustfs-bump
+  cancel-in-progress: false
+
+env:
+  RUSTFS_REPO: rajuversespace/rustfs
+  RUSTFS_BRANCH: feat/get-part-handler
+
+jobs:
+  ab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    outputs:
+      new: ${{ steps.sha.outputs.new }}
+      pass: ${{ steps.ab.outputs.pass }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Pinned and candidate RustFS commits
+        id: sha
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          branch="${BRANCH:-$RUSTFS_BRANCH}"
+          if ! [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "bad branch name: $branch"; exit 1; fi
+          old=$(sed -n 's/^  RUSTFS_SHA: *\([0-9a-f]\{40\}\).*/\1/p' .github/workflows/metrics.yml)
+          new=$(git ls-remote "https://github.com/$RUSTFS_REPO" "refs/heads/$branch" | cut -f1)
+          if ! [[ "$old" =~ ^[0-9a-f]{40}$ && "$new" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "cannot resolve pinned ($old) or candidate ($branch -> $new) commit"; exit 1
+          fi
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          if [ "$old" = "$new" ]; then
+            echo "RustFS $branch is at the pinned commit ${old:0:10}: nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Did this commit already fail?
+        id: failed
+        if: steps.sha.outputs.skip != 'true' && github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/ab-fail
+          key: rustfs-ab-fail-${{ steps.sha.outputs.new }}
+          lookup-only: true
+
+      - name: Skip a commit that already failed
+        id: go
+        if: steps.sha.outputs.skip != 'true'
+        env:
+          FAILED: ${{ steps.failed.outputs.cache-hit }}
+          NEW: ${{ steps.sha.outputs.new }}
+        run: |
+          if [ "$FAILED" = "true" ]; then
+            echo "RustFS ${NEW:0:10} already failed the A/B: skipped on schedule (run manually to re-measure)." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: RustFS old (pinned) on 9102
+        if: steps.go.outputs.run == 'true'
+        uses: ./.github/actions/rustfs
+        with:
+          repo: ${{ env.RUSTFS_REPO }}
+          sha: ${{ steps.sha.outputs.old }}
+          port: "9102"
+
+      - name: RustFS new (candidate) on 9103
+        if: steps.go.outputs.run == 'true'
+        uses: ./.github/actions/rustfs
+        with:
+          repo: ${{ env.RUSTFS_REPO }}
+          sha: ${{ steps.sha.outputs.new }}
+          port: "9103"
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.go.outputs.run == 'true'
+
+      - name: A/B (same s3ram build against both servers)
+        id: ab
+        if: steps.go.outputs.run == 'true'
+        working-directory: rust
+        env:
+          OLD: ${{ steps.sha.outputs.old }}
+          NEW: ${{ steps.sha.outputs.new }}
+        run: |
+          rm -f bench/server-ab.json  # only this run's report counts
+          rc=0
+          python3 bench/server_ab.py --old http://127.0.0.1:9102 --new http://127.0.0.1:9103 \
+            --rounds 7 --out bench/server-ab.json || rc=$?
+          verdict=$(jq -r .verdict bench/server-ab.json 2>/dev/null || echo none)
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          [ "$verdict" = none ] && exit "$((rc == 0 ? 1 : rc))"
+          {
+            echo "### RustFS ${OLD:0:10} (old) vs ${NEW:0:10} (new), 7 rounds, best round each"
+            echo
+            jq -r .table bench/server-ab.json
+            echo
+            echo "Verdict: **$verdict** (no server-bound metric worse beyond its margin)."
+          } | tee -a "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/ab.md"
+          [ "$rc" = 0 ] && echo "pass=true" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+
+      - name: A/B table
+        if: always() && steps.go.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustfs-ab
+          path: ${{ runner.temp }}/ab.md
+          if-no-files-found: ignore
+
+      - name: Remember the failure
+        if: failure() && steps.ab.outputs.verdict == 'fail'
+        run: mkdir -p ~/ab-fail && cp "$RUNNER_TEMP/ab.md" ~/ab-fail/ 2>/dev/null || true
+
+      - name: Save the failure marker
+        if: failure() && steps.ab.outputs.verdict == 'fail'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/ab-fail
+          key: rustfs-ab-fail-${{ steps.sha.outputs.new }}
+
+      - name: RustFS logs on failure
+        if: failure()
+        run: tail -50 ~/rustfs-9102.log ~/rustfs-9103.log 2>/dev/null || true
+
+  pr:
+    needs: ab
+    if: needs.ab.outputs.pass == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustfs-ab
+          path: ${{ runner.temp }}/ab
+
+      - name: Pull request moving the pin
+        env:
+          GH_TOKEN: ${{ secrets.S3RAM_BOT_TOKEN }}
+          NEW: ${{ needs.ab.outputs.new }}
+          AB: ${{ runner.temp }}/ab/ab.md
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "No S3RAM_BOT_TOKEN secret: A/B passed, no pull request opened." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! [[ "$NEW" =~ ^[0-9a-f]{40}$ ]]; then echo "bad sha: $NEW"; exit 1; fi
+          branch="rustfs/bump-${NEW:0:10}"
+          if [ "$(gh pr list --head "$branch" --state all --json number --jq length)" != 0 ]; then
+            echo "A pull request from $branch already exists." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh auth setup-git
+          git switch -c "$branch"
+          sed -i "s/^\(  RUSTFS_SHA: *\)[0-9a-f]\{40\}/\1$NEW/" .github/workflows/metrics.yml
+          git diff --quiet && { echo "pin line not found in metrics.yml"; exit 1; }
+          git add .github/workflows/metrics.yml
+          git -c user.name=rajuversespace -c user.email=246842698+rajuversespace@users.noreply.github.com \
+            commit -qm "ci: bump RustFS to ${NEW:0:10}"
+          git push -q --force origin "$branch"
+          { echo "Moves the pinned RustFS to $RUSTFS_REPO@$NEW: measured no slower than the current pin."; echo; cat "$AB"; } > "$RUNNER_TEMP/body.md"
+          gh pr create --base main --head "$branch" \
+            --title "ci: bump RustFS to ${NEW:0:10}" --body-file "$RUNNER_TEMP/body.md"

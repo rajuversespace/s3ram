@@ -1,0 +1,55 @@
+name: RustFS server
+description: Build RustFS at a commit (cached per commit) and start it on 127.0.0.1 with data on tmpfs.
+
+inputs:
+  repo:
+    description: GitHub repository to build RustFS from (owner/name)
+    required: true
+  sha:
+    description: Full commit sha to build
+    required: true
+  port:
+    description: Port to listen on (127.0.0.1)
+    default: "9102"
+
+runs:
+  using: composite
+  steps:
+    - name: RustFS binary (cached per commit)
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ~/rustfs-bin/${{ inputs.sha }}
+        key: rustfs-${{ runner.os }}-${{ inputs.sha }}
+
+    - name: Build RustFS from source
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        REPO: ${{ inputs.repo }}
+        SHA: ${{ inputs.sha }}
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq build-essential pkg-config cmake clang protobuf-compiler libssl-dev
+        rm -rf ~/rustfs-src && git init -q ~/rustfs-src && cd ~/rustfs-src
+        git fetch -q --depth 1 "https://github.com/$REPO" "$SHA"
+        git checkout -q FETCH_HEAD
+        # one target dir for every build in the job: a second commit reuses the compiled dependencies
+        CARGO_TARGET_DIR=~/rustfs-target cargo build --release --locked -p rustfs --bin rustfs
+        mkdir -p ~/rustfs-bin/"$SHA" && cp ~/rustfs-target/release/rustfs ~/rustfs-bin/"$SHA"/
+
+    - name: Start RustFS (data on tmpfs)
+      shell: bash
+      env:
+        SHA: ${{ inputs.sha }}
+        PORT: ${{ inputs.port }}
+        RUSTFS_ACCESS_KEY: rfsdemo
+        RUSTFS_SECRET_KEY: rfsdemo-secret-key
+        RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
+        RUSTFS_DRIVE_SYNC_ENABLE: "false"
+        RUSTFS_CONSOLE_ENABLE: "false"
+      run: |
+        mkdir -p /dev/shm/rustfs-"$PORT"
+        nohup ~/rustfs-bin/"$SHA"/rustfs --address 127.0.0.1:"$PORT" /dev/shm/rustfs-"$PORT" > ~/rustfs-"$PORT".log 2>&1 &
+        for i in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:"$PORT" && exit 0; sleep 1; done
+        cat ~/rustfs-"$PORT".log; exit 1
