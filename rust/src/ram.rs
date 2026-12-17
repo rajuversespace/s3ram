@@ -1,22 +1,41 @@
 //! Paged RAM over one unfinished multipart upload: page `p` is part `p + 1`.
 //!
 //! Resident pages live in local memory; a miss fetches the page with GetPart, an evicted dirty
-//! page goes back with UploadPart.
+//! page goes back with UploadPart in the background. A write to a page that is not resident does
+//! not fetch it: the page becomes resident as a *partial* page with only the written ranges
+//! valid, and the stored bytes are merged in later (on eviction or flush, or at once if a read
+//! needs an unwritten byte). Whole and partial pages live in separate fields so the hot paths
+//! test one thing, as before partial pages existed.
 
 use crate::client::{Result, S3};
-use crate::writeback::WriteBack;
+use crate::writeback::{Ranges, WriteBack, overlay};
 use std::sync::Arc;
 
 /// Largest read served by a ranged GetPart instead of a whole-page fault.
 const RANGED_MAX: usize = 64 * 1024;
 
+/// A page written without being fetched: only `valid` ranges of `data` hold real bytes.
+struct Partial {
+    data: Box<[u8]>,
+    valid: Ranges,
+}
+
 struct Slot {
+    /// The whole page, when resident and whole.
     data: Option<Box<[u8]>>,
+    /// The page, when resident but only partly known. Never set together with `data`.
+    partial: Option<Box<Partial>>,
     dirty: bool,
     stored: bool,
     used: u64,
     /// Small reads served by a ranged GetPart since the page was last resident.
     ranged: u8,
+}
+
+impl Slot {
+    fn resident(&self) -> bool {
+        self.data.is_some() || self.partial.is_some()
+    }
 }
 
 pub struct PagedRam {
@@ -61,6 +80,26 @@ fn par<T: Sync, R: Send>(
     })
 }
 
+/// Add `[s, e)` to sorted, disjoint `ranges`, merging overlaps and neighbours.
+fn add_range(ranges: &mut Ranges, s: usize, e: usize) {
+    let (mut s, mut e) = (s, e);
+    ranges.retain(|&(a, b)| {
+        if b < s || a > e {
+            true
+        } else {
+            s = s.min(a);
+            e = e.max(b);
+            false
+        }
+    });
+    let at = ranges.partition_point(|&(a, _)| a < s);
+    ranges.insert(at, (s, e));
+}
+
+fn covers(ranges: &Ranges, s: usize, e: usize) -> bool {
+    ranges.iter().any(|&(a, b)| a <= s && e <= b)
+}
+
 impl PagedRam {
     pub fn new(
         s3: Arc<S3>,
@@ -75,10 +114,11 @@ impl PagedRam {
             "{pages} pages; a multipart upload holds at most 10,000 parts"
         );
         let upload = s3.create_upload(key)?;
-        let wb = WriteBack::new(s3.clone(), key.to_string(), upload.clone(), 16, 32);
+        let wb = WriteBack::new(s3.clone(), key.to_string(), upload.clone(), 16, 64);
         let slots = (0..pages)
             .map(|_| Slot {
                 data: None,
+                partial: None,
                 dirty: false,
                 stored: false,
                 used: 0,
@@ -107,32 +147,52 @@ impl PagedRam {
         self.page_size.min(self.size - page * self.page_size)
     }
 
+    /// Hand page `page`'s current bytes to the background uploaders (a partial page is merged
+    /// with the stored part there).
+    fn submit(&self, page: usize) -> Result<()> {
+        let slot = &self.slots[page];
+        match (&slot.data, &slot.partial) {
+            (Some(data), _) => self.wb.submit(page, Arc::from(&data[..]), None),
+            (None, Some(p)) => self.wb.submit(
+                page,
+                Arc::from(&p.data[..]),
+                Some((p.valid.clone(), slot.stored)),
+            ),
+            (None, None) => unreachable!("only a resident page is submitted"),
+        }
+    }
+
     /// Evict the `n` least recently used pages; dirty ones go to the background uploaders.
     fn evict(&mut self, n: usize) -> Result<()> {
         let mut resident: Vec<usize> = (0..self.slots.len())
-            .filter(|&p| self.slots[p].data.is_some())
+            .filter(|&p| self.slots[p].resident())
             .collect();
         resident.sort_unstable_by_key(|&p| self.slots[p].used);
         resident.truncate(n);
         for p in resident {
-            let slot = &mut self.slots[p];
-            let data = slot.data.take().expect("resident");
-            if slot.dirty {
-                slot.dirty = false;
-                slot.stored = true;
-                self.wb.submit(p, Arc::from(data))?;
+            if self.slots[p].dirty {
+                self.submit(p)?;
+                self.slots[p].dirty = false;
+                self.slots[p].stored = true;
             }
+            self.slots[p].data = None;
+            self.slots[p].partial = None;
             self.resident -= 1;
+        }
+        Ok(())
+    }
+
+    fn make_room(&mut self, pages: usize) -> Result<()> {
+        let room = (self.resident + pages).saturating_sub(self.capacity);
+        if room > 0 {
+            self.evict(room)?;
         }
         Ok(())
     }
 
     /// Bring `pages` (none resident) in, fetching the stored ones in parallel.
     fn fetch(&mut self, pages: &[usize]) -> Result<()> {
-        let room = (self.resident + pages.len()).saturating_sub(self.capacity);
-        if room > 0 {
-            self.evict(room)?;
-        }
+        self.make_room(pages.len())?;
         let (s3, key, upload, slots, wb) =
             (&self.s3, &self.key, &self.upload, &self.slots, &self.wb);
         let fetched = par(self.workers, pages, |&p| {
@@ -165,8 +225,10 @@ impl PagedRam {
         } else {
             1
         };
+        // Skip resident pages, partial ones included: fetching a partial page would replace its
+        // unmerged writes with the stored bytes.
         let pages: Vec<usize> = (page..(page + window).min(self.slots.len()))
-            .filter(|&p| self.slots[p].data.is_none())
+            .filter(|&p| !self.slots[p].resident())
             .collect();
         if let Some(&last) = pages.last() {
             self.last_fault = Some(last);
@@ -174,14 +236,23 @@ impl PagedRam {
         self.fetch(&pages)
     }
 
-    fn page_mut(&mut self, page: usize) -> Result<&mut Slot> {
-        if self.slots[page].data.is_none() {
-            self.fault(page)?;
-        }
-        self.tick += 1;
-        let slot = &mut self.slots[page];
-        slot.used = self.tick;
-        Ok(slot)
+    /// Make a partial page whole: stored bytes under, written ranges over.
+    fn complete(&mut self, page: usize) -> Result<()> {
+        let partial = self.slots[page].partial.take().expect("partial");
+        let len = self.page_len(page);
+        let mut base = if let Some(data) = self.wb.get(page) {
+            data.to_vec()
+        } else if self.slots[page].stored {
+            self.s3
+                .get_part(&self.key, &self.upload, page + 1, None)?
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        base.resize(len, 0);
+        overlay(&mut base, &partial.data, &partial.valid);
+        self.slots[page].data = Some(base.into_boxed_slice());
+        Ok(())
     }
 
     pub fn read(&mut self, mut addr: usize, out: &mut [u8]) -> Result<()> {
@@ -191,7 +262,7 @@ impl PagedRam {
             let (page, off) = (addr / self.page_size, addr % self.page_size);
             let take = (out.len() - done).min(self.page_size - off);
             let dst = &mut out[done..done + take];
-            // Fast path: the page is resident.
+            // Fast path: the page is resident and whole.
             self.tick += 1;
             let slot = &mut self.slots[page];
             if let Some(data) = &slot.data {
@@ -206,35 +277,48 @@ impl PagedRam {
         Ok(())
     }
 
-    /// A read of a page that is not resident. A small read fetches just its bytes with a ranged
-    /// GetPart the first time; a second miss on the page (or a large read) pulls the page in.
+    /// A read of a page that is partial or not resident. A partial page serves a read inside its
+    /// written ranges and is completed from storage for any other. A small read of a page not
+    /// resident fetches just its bytes with a ranged GetPart the first time; a second miss on the
+    /// page (or a large read) pulls the page in.
     #[cold]
     #[inline(never)]
     fn read_miss(&mut self, page: usize, off: usize, dst: &mut [u8]) -> Result<()> {
-        let slot = &mut self.slots[page];
-        if dst.len() <= RANGED_MAX && slot.ranged == 0 {
-            slot.ranged = 1;
-            if !slot.stored {
-                dst.fill(0);
+        let end = off + dst.len();
+        if let Some(p) = &self.slots[page].partial {
+            if covers(&p.valid, off, end) {
+                dst.copy_from_slice(&p.data[off..end]);
+                self.slots[page].used = self.tick;
                 return Ok(());
             }
-            if let Some(data) = self.wb.get(page) {
-                dst.copy_from_slice(&data[off..off + dst.len()]);
+            self.complete(page)?;
+        } else {
+            let slot = &mut self.slots[page];
+            if dst.len() <= RANGED_MAX && slot.ranged == 0 {
+                slot.ranged = 1;
+                if !slot.stored {
+                    dst.fill(0);
+                    return Ok(());
+                }
+                if let Some(data) = self.wb.get(page) {
+                    dst.copy_from_slice(&data[off..end]);
+                    return Ok(());
+                }
+                let range = format!("bytes={off}-{}", end - 1);
+                match self
+                    .s3
+                    .get_part(&self.key, &self.upload, page + 1, Some(&range))?
+                {
+                    Some(bytes) => dst.copy_from_slice(&bytes),
+                    None => dst.fill(0),
+                }
                 return Ok(());
             }
-            let range = format!("bytes={off}-{}", off + dst.len() - 1);
-            match self
-                .s3
-                .get_part(&self.key, &self.upload, page + 1, Some(&range))?
-            {
-                Some(bytes) => dst.copy_from_slice(&bytes),
-                None => dst.fill(0),
-            }
-            return Ok(());
+            self.fault(page)?;
         }
-        let len = dst.len();
-        let slot = self.page_mut(page)?;
-        dst.copy_from_slice(&slot.data.as_ref().expect("resident")[off..off + len]);
+        let slot = &mut self.slots[page];
+        slot.used = self.tick;
+        dst.copy_from_slice(&slot.data.as_ref().expect("resident")[off..end]);
         Ok(())
     }
 
@@ -244,12 +328,56 @@ impl PagedRam {
         while done < data.len() {
             let (page, off) = (addr / self.page_size, addr % self.page_size);
             let take = (data.len() - done).min(self.page_size - off);
-            let slot = self.page_mut(page)?;
-            slot.data.as_mut().expect("resident")[off..off + take]
-                .copy_from_slice(&data[done..done + take]);
-            slot.dirty = true;
+            let src = &data[done..done + take];
+            // Fast path: the page is resident and whole.
+            self.tick += 1;
+            let slot = &mut self.slots[page];
+            if let Some(d) = &mut slot.data {
+                slot.used = self.tick;
+                d[off..off + take].copy_from_slice(src);
+                slot.dirty = true;
+            } else {
+                self.write_miss(page, off, src)?;
+            }
             done += take;
             addr += take;
+        }
+        Ok(())
+    }
+
+    /// A write to a page that is partial or not resident. A page not resident is not fetched:
+    /// it is taken whole from an in-flight upload, as zeros if it was never stored, or else made
+    /// partial with only this write's range valid.
+    #[cold]
+    #[inline(never)]
+    fn write_miss(&mut self, page: usize, off: usize, src: &[u8]) -> Result<()> {
+        if !self.slots[page].resident() {
+            self.make_room(1)?;
+            let len = self.page_len(page);
+            match self.wb.get(page) {
+                Some(data) => self.slots[page].data = Some(data.to_vec().into_boxed_slice()),
+                None if !self.slots[page].stored => {
+                    self.slots[page].data = Some(vec![0; len].into_boxed_slice());
+                }
+                None => {
+                    self.slots[page].partial = Some(Box::new(Partial {
+                        data: vec![0; len].into_boxed_slice(),
+                        valid: Vec::new(),
+                    }));
+                }
+            }
+            self.resident += 1;
+        }
+        let end = off + src.len();
+        let slot = &mut self.slots[page];
+        slot.used = self.tick;
+        slot.dirty = true;
+        if let Some(d) = &mut slot.data {
+            d[off..end].copy_from_slice(src);
+        } else {
+            let p = slot.partial.as_mut().expect("resident");
+            p.data[off..end].copy_from_slice(src);
+            add_range(&mut p.valid, off, end);
         }
         Ok(())
     }
@@ -258,9 +386,7 @@ impl PagedRam {
     pub fn flush(&mut self) -> Result<()> {
         for p in 0..self.slots.len() {
             if self.slots[p].dirty {
-                let data: Arc<[u8]> =
-                    Arc::from(&self.slots[p].data.as_ref().expect("dirty is resident")[..]);
-                self.wb.submit(p, data)?;
+                self.submit(p)?;
                 self.slots[p].dirty = false;
                 self.slots[p].stored = true;
             }
@@ -273,6 +399,7 @@ impl PagedRam {
         self.flush()?;
         for slot in &mut self.slots {
             slot.data = None;
+            slot.partial = None;
             slot.ranged = 0;
         }
         self.resident = 0;

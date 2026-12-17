@@ -8,5 +8,6 @@ RAM disk, syncs off), loopback, Apple M5 Max; 256 MiB RAM, 1 MiB pages, 64 cache
 | version | date | seq_write ↑ (MiB/s) | cold_seq_read ↑ (MiB/s) | cold_4k_p50 ↓ (us) | cold_4k_p99 ↓ (us) | mixed_4k ↓ (us/op) | hot_read_1b ↓ (ns/op) | hot_write_1b ↓ (ns/op) | hot_copy_1mib ↑ (GiB/s) | evict_write_p50 ↓ (us) |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0.1.0 | 2026-12-17 | 700.10 | 2482.77 | 411.21 | 493.83 | 463.04 | 4.95 | 4.76 | 70.00 | 926.46 |
+| 0.2.0 | 2026-12-17 | 699.73 | 2466.33 | 422.62 | 624.12 | 459.33 | 5.33 | 2.94 | 68.45 | 40.54 |
 
 Each release's head-to-head numbers against its base are in `bench/releases/<version>.json`.

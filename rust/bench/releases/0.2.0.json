@@ -1,0 +1,72 @@
+{
+  "version": "0.2.0",
+  "date": "2026-12-17",
+  "base": "rust-v0.1.0",
+  "metrics": {
+    "seq_write": 699.7330780707065,
+    "cold_seq_read": 2466.3258608958495,
+    "cold_4k_p50": 422.625,
+    "cold_4k_p99": 624.125,
+    "mixed_4k": 459.325125,
+    "hot_read_1b": 5.3301045,
+    "hot_write_1b": 2.936625,
+    "hot_copy_1mib": 68.44863544304951,
+    "evict_write_p50": 40.542
+  },
+  "vs_base": {
+    "seq_write": {
+      "base": 694.9719946239463,
+      "new": 699.7330780707065,
+      "change_pct": 0.7,
+      "status": "same"
+    },
+    "cold_seq_read": {
+      "base": 2508.878465173998,
+      "new": 2466.3258608958495,
+      "change_pct": -1.7,
+      "status": "same"
+    },
+    "cold_4k_p50": {
+      "base": 401.541,
+      "new": 422.625,
+      "change_pct": -5.0,
+      "status": "same"
+    },
+    "cold_4k_p99": {
+      "base": 534.75,
+      "new": 624.125,
+      "change_pct": -14.3,
+      "status": "same"
+    },
+    "mixed_4k": {
+      "base": 451.33825,
+      "new": 459.325125,
+      "change_pct": -1.7,
+      "status": "same"
+    },
+    "hot_read_1b": {
+      "base": 4.8693125,
+      "new": 5.3301045,
+      "change_pct": -8.6,
+      "status": "same"
+    },
+    "hot_write_1b": {
+      "base": 4.5914585,
+      "new": 2.936625,
+      "change_pct": 56.4,
+      "status": "better"
+    },
+    "hot_copy_1mib": {
+      "base": 67.18985164480756,
+      "new": 68.44863544304951,
+      "change_pct": 1.9,
+      "status": "same"
+    },
+    "evict_write_p50": {
+      "base": 924.458,
+      "new": 40.542,
+      "change_pct": 2180.2,
+      "status": "better"
+    }
+  }
+}
