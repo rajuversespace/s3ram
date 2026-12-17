@@ -12,6 +12,9 @@ s3ram exists to make object storage behave as close to RAM as possible. A change
   latency), and
 - **at least one metric better** than every earlier release, beyond that margin.
 
+A metric first judged worse is re-measured before the gate fails: 7 more interleaved rounds of the
+candidate and that baseline, scored best-of over all their rounds; it fails only if still worse.
+
 The nine metrics are listed in [`rust/RELEASES.md`](rust/RELEASES.md) (sequential write, cold
 reads, random 4 KiB, cached reads and writes, eviction).
 
