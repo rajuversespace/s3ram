@@ -55,8 +55,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          # Only the highest release tag is "Latest", whatever order releases are (re)published in.
+          git fetch --tags --quiet
+          newest=$(git tag --list 'rust-v*' --sort=-v:refname | head -1)
+          latest=$([ "$TAG" = "$newest" ] && echo true || echo false)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$(cat title.txt)" --notes-file body.md
+            gh release edit "$TAG" --title "$(cat title.txt)" --notes-file body.md --latest="$latest"
           else
-            gh release create "$TAG" --verify-tag --title "$(cat title.txt)" --notes-file body.md
+            gh release create "$TAG" --verify-tag --title "$(cat title.txt)" --notes-file body.md --latest="$latest"
           fi
