@@ -8,6 +8,7 @@
 //! test one thing, as before partial pages existed.
 
 use crate::client::{Result, S3};
+use crate::prefetch::Prefetcher;
 use crate::writeback::{Ranges, WriteBack, overlay};
 use std::sync::Arc;
 
@@ -30,6 +31,9 @@ struct Slot {
     used: u64,
     /// Small reads served by a ranged GetPart since the page was last resident.
     ranged: u8,
+    /// Bumped whenever the page's bytes may have changed since a background fetch could have
+    /// started: a prefetched copy with an older generation is stale.
+    generation: u32,
 }
 
 impl Slot {
@@ -57,7 +61,8 @@ pub struct PagedRam {
     streak: u32,
     pub workers: usize,
     pub readahead: usize,
-    wb: WriteBack,
+    wb: Arc<WriteBack>,
+    pf: Prefetcher,
 }
 
 /// Run `f` over `items` on up to `workers` scoped threads; first error wins.
@@ -121,7 +126,14 @@ impl PagedRam {
             "{pages} pages; a multipart upload holds at most 10,000 parts"
         );
         let upload = s3.create_upload(key)?;
-        let wb = WriteBack::new(s3.clone(), key.to_string(), upload.clone(), 16, 64);
+        let wb = Arc::new(WriteBack::new(
+            s3.clone(),
+            key.to_string(),
+            upload.clone(),
+            16,
+            64,
+        ));
+        let pf = Prefetcher::new(s3.clone(), wb.clone(), key.to_string(), upload.clone(), 16);
         let slots = (0..pages)
             .map(|_| Slot {
                 data: None,
@@ -130,6 +142,7 @@ impl PagedRam {
                 stored: false,
                 used: 0,
                 ranged: 0,
+                generation: 0,
             })
             .collect();
         Ok(Self {
@@ -149,6 +162,7 @@ impl PagedRam {
             workers: 16,
             readahead: 16,
             wb,
+            pf,
         })
     }
 
@@ -185,6 +199,7 @@ impl PagedRam {
                 }
                 self.slots[p].dirty = false;
                 self.slots[p].stored = true;
+                self.slots[p].generation = self.slots[p].generation.wrapping_add(1);
             }
             self.resident -= 1;
         }
@@ -199,12 +214,23 @@ impl PagedRam {
         Ok(())
     }
 
-    /// Bring `pages` (none resident) in, fetching the stored ones in parallel.
+    /// Bring `pages` (none resident) in: a prefetched copy is used if its generation still
+    /// matches, the rest are fetched in parallel.
     fn fetch(&mut self, pages: &[usize]) -> Result<()> {
         self.make_room(pages.len())?;
+        let mut have: Vec<(usize, Option<Vec<u8>>)> = Vec::with_capacity(pages.len());
+        let mut need = Vec::new();
+        for &p in pages {
+            match self.pf.take(p) {
+                Some((generation, Ok(data))) if generation == self.slots[p].generation => {
+                    have.push((p, data))
+                }
+                _ => need.push(p),
+            }
+        }
         let (s3, key, upload, slots, wb) =
             (&self.s3, &self.key, &self.upload, &self.slots, &self.wb);
-        let fetched = par(self.workers, pages, |&p| {
+        let fetched = par(self.workers, &need, |&p| {
             if let Some(data) = wb.get(p) {
                 return Ok(Some(data.to_vec()));
             }
@@ -214,14 +240,19 @@ impl PagedRam {
                 Ok(None)
             }
         })?;
-        for (&p, data) in pages.iter().zip(fetched) {
+        have.extend(need.into_iter().zip(fetched));
+        for (p, data) in have {
             let len = self.page_len(p);
-            self.slots[p].data = Some(data.unwrap_or_else(|| vec![0; len]).into_boxed_slice());
+            let slot = &mut self.slots[p];
+            slot.data = Some(data.unwrap_or_else(|| vec![0; len]).into_boxed_slice());
+            slot.generation = slot.generation.wrapping_add(1);
             self.resident += 1;
         }
         Ok(())
     }
 
+    /// Fetch `page`. After two sequential faults, keep the next `readahead` pages on their way
+    /// in the background, so a sequential reader finds each one already fetched.
     fn fault(&mut self, page: usize) -> Result<()> {
         self.streak = if self.last_fault.is_some_and(|last| page == last + 1) {
             self.streak + 1
@@ -229,20 +260,21 @@ impl PagedRam {
             0
         };
         self.last_fault = Some(page);
-        let window = if self.streak >= 2 {
-            self.readahead.min(self.capacity)
-        } else {
-            1
-        };
-        // Skip resident pages, partial ones included: fetching a partial page would replace its
-        // unmerged writes with the stored bytes.
-        let pages: Vec<usize> = (page..(page + window).min(self.slots.len()))
-            .filter(|&p| !self.slots[p].resident())
-            .collect();
-        if let Some(&last) = pages.last() {
-            self.last_fault = Some(last);
+        self.fetch(&[page])?;
+        if self.streak >= 2 {
+            let end = (page + 1 + self.readahead).min(self.slots.len());
+            for q in page + 1..end {
+                if self.pf.queued() >= 2 * self.readahead {
+                    break;
+                }
+                // Skip resident pages, partial ones included: their bytes are newer than storage.
+                let slot = &self.slots[q];
+                if !slot.resident() && slot.stored {
+                    self.pf.request(q, slot.generation);
+                }
+            }
         }
-        self.fetch(&pages)
+        Ok(())
     }
 
     /// Make a partial page whole: stored bytes under, written ranges over.
@@ -375,6 +407,7 @@ impl PagedRam {
                     }));
                 }
             }
+            self.slots[page].generation = self.slots[page].generation.wrapping_add(1);
             self.resident += 1;
         }
         let end = off + src.len();
@@ -412,6 +445,7 @@ impl PagedRam {
     /// Flush, then forget every resident page: the next access of each is a cold read.
     pub fn drop_cache(&mut self) -> Result<()> {
         self.flush()?;
+        self.pf.clear();
         for slot in &mut self.slots {
             slot.data = None;
             slot.partial = None;
@@ -424,6 +458,7 @@ impl PagedRam {
     }
 
     pub fn free(self) -> Result<()> {
+        self.pf.clear();
         self.wb.drain()?;
         self.s3.abort(&self.key, &self.upload)
     }

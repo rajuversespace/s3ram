@@ -1,0 +1,120 @@
+{
+  "date": "2026-12-17",
+  "source_hash": "78a86fe5887f3673ed47c65a4c2d67d7b17861512ad74674ff5cf274dccf9dfa",
+  "rounds": 5,
+  "baselines": [
+    "rust-v0.1.0",
+    "rust-v0.2.0",
+    "rust-v0.3.0"
+  ],
+  "verdict": "pass",
+  "vs_all": {
+    "seq_write": {
+      "best_old": 700.7527053064592,
+      "best_old_release": "rust-v0.3.0",
+      "new": 692.9092512181737,
+      "change_pct": -1.1,
+      "status": "same",
+      "margin_pct": 5
+    },
+    "cold_seq_read": {
+      "best_old": 2522.85310719319,
+      "best_old_release": "rust-v0.2.0",
+      "new": 3001.607794800242,
+      "change_pct": 19.0,
+      "status": "better",
+      "margin_pct": 5
+    },
+    "cold_4k_p50": {
+      "best_old": 375.083,
+      "best_old_release": "rust-v0.2.0",
+      "new": 381.166,
+      "change_pct": -1.6,
+      "status": "same",
+      "margin_pct": 5
+    },
+    "cold_4k_p99": {
+      "best_old": 512.917,
+      "best_old_release": "rust-v0.2.0",
+      "new": 513.042,
+      "change_pct": -0.0,
+      "status": "same",
+      "margin_pct": 15
+    },
+    "mixed_4k": {
+      "best_old": 448.33889600000003,
+      "best_old_release": "rust-v0.1.0",
+      "new": 457.0019375,
+      "change_pct": -1.9,
+      "status": "same",
+      "margin_pct": 5
+    },
+    "hot_read_1b": {
+      "best_old": 12.537604,
+      "best_old_release": "rust-v0.3.0",
+      "new": 12.059229,
+      "change_pct": 4.0,
+      "status": "same",
+      "margin_pct": 5
+    },
+    "hot_write_1b": {
+      "best_old": 5.3709165,
+      "best_old_release": "rust-v0.2.0",
+      "new": 4.861375,
+      "change_pct": 10.5,
+      "status": "better",
+      "margin_pct": 5
+    },
+    "hot_copy_1mib": {
+      "best_old": 69.09641959821218,
+      "best_old_release": "rust-v0.1.0",
+      "new": 68.68131868131869,
+      "change_pct": -0.6,
+      "status": "same",
+      "margin_pct": 5
+    },
+    "evict_write_p50": {
+      "best_old": 8.959,
+      "best_old_release": "rust-v0.3.0",
+      "new": 8.917,
+      "change_pct": 0.5,
+      "status": "same",
+      "margin_pct": 5
+    }
+  },
+  "baseline_metrics": {
+    "rust-v0.1.0": {
+      "seq_write": 699.3385088171069,
+      "cold_seq_read": 2508.411384366277,
+      "cold_4k_p50": 388.958,
+      "cold_4k_p99": 536.375,
+      "mixed_4k": 448.33889600000003,
+      "hot_read_1b": 13.869646,
+      "hot_write_1b": 7.65225,
+      "hot_copy_1mib": 69.09641959821218,
+      "evict_write_p50": 944.416
+    },
+    "rust-v0.2.0": {
+      "seq_write": 694.6571436227388,
+      "cold_seq_read": 2522.85310719319,
+      "cold_4k_p50": 375.083,
+      "cold_4k_p99": 512.917,
+      "mixed_4k": 454.9358335,
+      "hot_read_1b": 13.8410835,
+      "hot_write_1b": 5.3709165,
+      "hot_copy_1mib": 68.54073034545756,
+      "evict_write_p50": 33.042
+    },
+    "rust-v0.3.0": {
+      "seq_write": 700.7527053064592,
+      "cold_seq_read": 2499.1630732411368,
+      "cold_4k_p50": 384.41700000000003,
+      "cold_4k_p99": 515.5,
+      "mixed_4k": 453.46375,
+      "hot_read_1b": 12.537604,
+      "hot_write_1b": 5.4179375,
+      "hot_copy_1mib": 68.69037675297841,
+      "evict_write_p50": 8.959
+    }
+  }
+}
