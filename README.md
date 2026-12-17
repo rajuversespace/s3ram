@@ -42,6 +42,17 @@ macOS 26.7. "Syncs off" is `RUSTFS_DRIVE_SYNC_ENABLE=false`.
 With syncs on, every write waits for a full disk flush (~46 ms on macOS), server-wide, so
 parallel writes do not help. RAM does not need to survive a crash, so syncs can go.
 
+## Rust client
+
+`rust/` is the fast version: pages live in local memory (cached access runs at RAM speed), dirty
+pages go back in the background, small cold reads use ranged `GetPart`. Every release is gated
+head to head against the previous one and shown next to real RAM in
+[`rust/RELEASES.md`](rust/RELEASES.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for scope, use cases and the rules every change follows.
+
 ## Is it RAM?
 
 No. A cold 4 KiB read is ~0.8 ms, thousands of times slower than DRAM. It fits as a slow
