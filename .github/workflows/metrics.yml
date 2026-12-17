@@ -1,31 +1,98 @@
 name: Metrics
 
-# Required check. A pull request that changes the library (rust/src) must carry
-# rust/bench/pr-check.json from `uv run bench/release.py --check`: the QA rule
-# (no metric worse than the best release, at least one better than all of them)
-# measured on exactly the code in the pull request. The benchmark needs a live
-# GetPart server, so it runs on the contributor's machine; this check verifies
-# the report matches the code and passed. The maintainer re-runs it before merging.
+# Required check. Builds RustFS with GetPart from source on the runner, starts it,
+# runs the live tests against it, and, when the pull request changes the library
+# (rust/src), runs the QA rule head to head against every release and unreleased
+# main: no metric worse than the best of them, at least one better than all.
 
 on:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  # RustFS with the GetPart operation (rustfs/rustfs#10195), pinned.
+  RUSTFS_REPO: rajuversespace/rustfs
+  RUSTFS_SHA: ad5b02ed79875cb063ba2bd647f106291a321f60
+  S3RAM_ENDPOINT: http://127.0.0.1:9102
+
 jobs:
   metrics:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: QA rule report
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+
+      - name: RustFS binary (cached per pinned commit)
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/rustfs-bin
+          key: rustfs-${{ runner.os }}-${{ env.RUSTFS_SHA }}
+
+      - name: Build RustFS from source
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          if git diff --quiet "$BASE"...HEAD -- rust/src; then
-            echo "Library unchanged: no metrics report needed."
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config cmake clang protobuf-compiler libssl-dev
+          git init -q ~/rustfs-src && cd ~/rustfs-src
+          git fetch -q --depth 1 "https://github.com/$RUSTFS_REPO" "$RUSTFS_SHA"
+          git checkout -q FETCH_HEAD
+          cargo build --release --locked -p rustfs --bin rustfs
+          mkdir -p ~/rustfs-bin && cp target/release/rustfs ~/rustfs-bin/
+
+      - name: Start RustFS (data on tmpfs)
+        env:
+          RUSTFS_ACCESS_KEY: rfsdemo
+          RUSTFS_SECRET_KEY: rfsdemo-secret-key
+          RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
+          RUSTFS_DRIVE_SYNC_ENABLE: "false"
+        run: |
+          mkdir -p /dev/shm/rustfs
+          nohup ~/rustfs-bin/rustfs --address 127.0.0.1:9102 /dev/shm/rustfs > ~/rustfs.log 2>&1 &
+          for i in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:9102 && exit 0; sleep 1; done
+          cat ~/rustfs.log; exit 1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Live tests
+        working-directory: rust
+        run: cargo test --release
+
+      - name: Library changed?
+        id: changed
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          git branch -f main origin/main 2>/dev/null || true
+          if [ -z "$base" ] || ! git diff --quiet "$base"...HEAD -- rust/src; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            python3 rust/bench/pr_check.py
+            echo "Library unchanged: live tests are enough, no QA rule run."
           fi
+
+      - name: QA rule (head to head against every release)
+        if: steps.changed.outputs.run == 'true'
+        working-directory: rust
+        run: |
+          rm -f bench/pr-check.json  # only this run's report counts
+          uv run -q bench/release.py --check --rounds 7 || true
+          python3 bench/pr_check.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report
+        if: always() && steps.changed.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-check
+          path: rust/bench/pr-check.json
+          if-no-files-found: ignore
+
+      - name: RustFS log on failure
+        if: failure()
+        run: tail -100 ~/rustfs.log

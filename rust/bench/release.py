@@ -111,9 +111,11 @@ def release_tags() -> list[str]:
 def quiet_machine() -> None:
     """Refuse to benchmark when the numbers would be noise: on battery (macOS throttles the CPU)
     or with the machine already busy. Override with --force."""
-    if "--force" in sys.argv:
+    if "--force" in sys.argv or os.environ.get("GITHUB_ACTIONS"):  # a CI runner is dedicated to the job
         return
-    power = subprocess.run(["pmset", "-g", "batt"], check=False, capture_output=True, text=True).stdout
+    power = ""
+    if sys.platform == "darwin":
+        power = subprocess.run(["pmset", "-g", "batt"], check=False, capture_output=True, text=True).stdout
     if "Battery Power" in power:
         sys.exit("refusing to benchmark on battery power (CPU is throttled): plug in, or pass --force")
     load = os.getloadavg()[0]
