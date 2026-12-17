@@ -1,5 +1,7 @@
 # Contributing to s3ram
 
+What a pull request needs to be approved and merged: [GOVERNANCE.md](GOVERNANCE.md).
+
 Thanks for your interest! s3ram turns an unfinished S3 multipart upload into memory
 (`UploadPart` writes, `GetPart` reads). The goal is simple: get as close to real RAM speed as
 storage allows, and prove every step with numbers.

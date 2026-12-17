@@ -8,8 +8,8 @@
 - [ ] `ruff check .` passes (Python)
 - [ ] Bug fix: a regression test that fails without the fix (how I checked: ...)
 - [ ] No existing test weakened, skipped or deleted
-- [ ] Performance change: my numbers (endpoint, before/after) are below
+- [ ] Changes `rust/src`: ran `uv run bench/release.py --check` on the final code and committed `rust/bench/pr-check.json` (verdict: pass)
 
-## Numbers (performance changes)
+## Numbers (library changes)
 
-<!-- Paste the relevant metrics. The maintainer's head-to-head release gate decides. -->
+<!-- Paste the QA rule table printed by --check. See GOVERNANCE.md. -->

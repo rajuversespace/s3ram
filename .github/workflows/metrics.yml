@@ -1,0 +1,31 @@
+name: Metrics
+
+# Required check. A pull request that changes the library (rust/src) must carry
+# rust/bench/pr-check.json from `uv run bench/release.py --check`: the QA rule
+# (no metric worse than the best release, at least one better than all of them)
+# measured on exactly the code in the pull request. The benchmark needs a live
+# GetPart server, so it runs on the contributor's machine; this check verifies
+# the report matches the code and passed. The maintainer re-runs it before merging.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  metrics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: QA rule report
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git diff --quiet "$BASE"...HEAD -- rust/src; then
+            echo "Library unchanged: no metrics report needed."
+          else
+            python3 rust/bench/pr_check.py
+          fi
