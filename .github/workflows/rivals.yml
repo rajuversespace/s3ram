@@ -18,6 +18,11 @@ permissions:
 env:
   S3RAM_ENDPOINT: http://127.0.0.1:9102
 
+defaults:
+  run:
+    # bash -eo pipefail: a failing command piped into tee must fail the step.
+    shell: bash
+
 jobs:
   rivals:
     runs-on: ubuntu-latest

@@ -19,6 +19,11 @@ env:
   RUSTFS_SHA: ad5b02ed79875cb063ba2bd647f106291a321f60
   S3RAM_ENDPOINT: http://127.0.0.1:9102
 
+defaults:
+  run:
+    # bash -eo pipefail: a failing command piped into tee must fail the step.
+    shell: bash
+
 jobs:
   metrics:
     runs-on: ubuntu-latest

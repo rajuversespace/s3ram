@@ -33,6 +33,11 @@ env:
   RUSTFS_REPO: rajuversespace/rustfs
   RUSTFS_BRANCH: feat/get-part-handler
 
+defaults:
+  run:
+    # bash -eo pipefail: a failing command piped into tee must fail the step.
+    shell: bash
+
 jobs:
   ab:
     runs-on: ubuntu-latest
