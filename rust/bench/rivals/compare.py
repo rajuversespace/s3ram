@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""s3ram against s3backer and mmapurl on one S3 server: the harness phases, best of N rounds.
+"""s3ram against s3backer (default and --directIO) and mmapurl on one S3 server: harness phases, best of N.
 
 Rounds are interleaved (each round runs every tool once, in a rotated order) so a slow patch on
 the shared machine hits every tool, not one. Per metric the best round counts. A metric a tool
@@ -36,6 +36,12 @@ METRICS = [
 ]
 
 Result = dict[str, float | None]
+S3BACKERS = ("s3backer", "s3backer-directio")  # its default (kernel page cache in front); --directIO
+MMAPURL_URL = "s3://rivals-mmapurl/data.bin"
+# mmapurl ignores --page-kib/--cache-pages: 4 KiB pages, read ahead once a 256 KiB or 32 MiB region
+# fills, 128 MiB loaded cap (src/heuristics.rs, compile-time). Its cold 4 KiB and mixed reads are measured on
+# different terms from the 1 MiB-page tools.
+NOT_COMPARABLE = {"mmapurl": ["cold_4k_p50", "cold_4k_p99", "mixed_4k"]}
 TOOL_TIMEOUT_S = 40 * 60  # one tool, one round; a hung FUSE mount must not eat the job
 
 
@@ -75,13 +81,20 @@ def fmt(v: float | None) -> str:
 
 def table(results: dict[str, Result]) -> str:
     tools = list(results)
+
+    def cell(t: str, name: str) -> str:
+        v = fmt(results[t].get(name))
+        return f"{v} (nc)" if name in NOT_COMPARABLE.get(t, []) and v != "n/a" else v
+
     lines = [
         "| metric | unit | better | " + " | ".join(tools) + " |",
         "|---|---|---|" + "---|" * len(tools),
     ]
     for name, unit, higher in METRICS:
-        cells = " | ".join(fmt(results[t].get(name)) for t in tools)
+        cells = " | ".join(cell(t, name) for t in tools)
         lines.append(f"| {name} | {unit} | {'higher' if higher else 'lower'} | {cells} |")
+    if any(t in NOT_COMPARABLE for t in tools):
+        lines += ["", "(nc) not comparable: mmapurl uses 4 KiB pages, its own read ahead and a 128 MiB cache."]
     return "\n".join(lines)
 
 
@@ -101,7 +114,7 @@ def main() -> int:
         default=200_000,
         help="hot byte ops per pass for s3backer (each is a FUSE round trip; per-op mean)",
     )
-    p.add_argument("--tools", default="s3ram,s3backer,mmapurl")
+    p.add_argument("--tools", default="s3ram,s3backer,s3backer-directio,mmapurl")
     p.add_argument("--ram", action="store_true", help="add the real RAM row")
     p.add_argument("--json", help="write per-round and best results here")
     a = p.parse_args()
@@ -115,28 +128,19 @@ def main() -> int:
     tools = a.tools.split(",") + (["ram"] if a.ram else [])
     state = Path(tempfile.mkdtemp(prefix="rivals-"))
 
-    if "mmapurl" in tools:
-        # mmapurl maps an existing object: upload the bytes every round starts from (rep 0)
-        data = state / "data.bin"
-        subprocess.run([a.driver, "gen", *shape, "--out", str(data)], check=True)
-        s3(env, a.endpoint, "PUT", "rivals-mmapurl")
-        s3(env, a.endpoint, "PUT", "rivals-mmapurl/data.bin", "-T", str(data))
-        data.unlink()
-    if "s3backer" in tools:
-        s3(env, a.endpoint, "PUT", "rivals-s3backer")
-
-    def s3backer_env(rnd: int) -> dict[str, str]:
+    def s3backer_env(tool: str, rnd: int) -> dict[str, str]:
         e = dict(env)
         e.update(
             S3BACKER=str(rivals / "bin" / "s3backer"),
             ENDPOINT=a.endpoint,
             BUCKET="rivals-s3backer",
-            PREFIX=f"{state.name}/round{rnd}/",  # a fresh volume per round, like a new upload
+            PREFIX=f"{state.name}/{tool}/round{rnd}/",  # a fresh volume per run, like a new upload
             MNT=str(state / "mnt"),
             STATE=str(state / "s3backer"),
             SIZE_MIB=str(a.size_mib),
             PAGE_KIB=str(a.page_kib),
             CACHE_PAGES=str(a.cache_pages),
+            DIRECT_IO="1" if tool == "s3backer-directio" else "0",
         )
         return e
 
@@ -146,35 +150,75 @@ def main() -> int:
         if tool == "ram":
             return run_json([a.harness, "--backend", "ram", "--reps", "1", *shape], env)
         if tool == "mmapurl":
+            if not mmapurl_ready:
+                raise RuntimeError("mmapurl object was not uploaded")
             e = dict(env, MMAPURL_ENDPOINT=a.endpoint, AWS_DEFAULT_REGION="us-east-1")
             cmd = [a.driver, "--backend", "mmapurl", "--lib", str(rivals / "lib" / "libmmapurl.so")]
-            return run_json([*cmd, "--url", "s3://rivals-mmapurl/data.bin", *shape], e)
-        if tool == "s3backer":
-            e = s3backer_env(rnd)
+            return run_json([*cmd, "--url", MMAPURL_URL, *shape], e)
+        if tool in S3BACKERS:
+            e = s3backer_env(tool, rnd)
             ctl = str(HERE / "s3backer.sh")
-            subprocess.run([ctl, "up"], env=e, check=True)
             try:
+                subprocess.run([ctl, "up"], env=e, check=True)
                 cmd = [a.driver, "--backend", "file", "--path", str(state / "mnt" / "file")]
                 cmd += ["--drop-cmd", f"{ctl} cycle", "--hot-ops", str(a.fuse_hot_ops)]
                 return run_json([*cmd, *shape], e)
             finally:
-                subprocess.run([ctl, "down"], env=e, check=True)
-                subprocess.run([ctl, "erase"], env=e, check=True)
+                for step in ("down", "erase"):
+                    rc = subprocess.run([ctl, step], env=e, check=False).returncode
+                    if rc != 0:
+                        print(f"s3backer.sh {step}: exit {rc}", file=sys.stderr, flush=True)
         raise ValueError(f"unknown tool {tool}")
 
     rounds: dict[str, list[Result]] = {t: [] for t in tools}
-    for rnd in range(a.rounds):
-        order = tools[rnd % len(tools) :] + tools[: rnd % len(tools)]
-        for tool in order:
-            rounds[tool].append(run(tool, rnd))
+    failures: list[str] = []
 
-    if "mmapurl" in tools:
-        s3(env, a.endpoint, "DELETE", "rivals-mmapurl/data.bin")
+    def report() -> dict[str, Result]:
+        results = {t: best(rs) for t, rs in rounds.items()}
+        if a.json:
+            doc = {"best": results, "rounds": rounds, "failures": failures, "not_comparable": NOT_COMPARABLE}
+            Path(a.json).write_text(json.dumps(doc, indent=1) + "\n")
+        return results
 
-    results = {t: best(rs) for t, rs in rounds.items()}
-    if a.json:
-        Path(a.json).write_text(json.dumps({"best": results, "rounds": rounds}, indent=1) + "\n")
-    print(table(results))
+    mmapurl_ready = False
+    try:
+        if "mmapurl" in tools:
+            try:
+                # mmapurl maps an existing object: upload the bytes every round starts from (rep 0)
+                data = state / "data.bin"
+                subprocess.run([a.driver, "gen", *shape, "--out", str(data)], check=True)
+                s3(env, a.endpoint, "PUT", "rivals-mmapurl")
+                s3(env, a.endpoint, "PUT", MMAPURL_URL.removeprefix("s3://"), "-T", str(data))
+                data.unlink()
+                mmapurl_ready = True
+            except (subprocess.SubprocessError, OSError, RuntimeError) as err:
+                failures.append(f"mmapurl setup: {err}")
+                print(failures[-1], file=sys.stderr, flush=True)
+        if any(t in S3BACKERS for t in tools):
+            s3(env, a.endpoint, "PUT", "rivals-s3backer")
+
+        for rnd in range(a.rounds):
+            order = tools[rnd % len(tools) :] + tools[: rnd % len(tools)]
+            for tool in order:
+                try:
+                    rounds[tool].append(run(tool, rnd))
+                except (subprocess.SubprocessError, OSError, RuntimeError, ValueError, IndexError) as err:
+                    failures.append(f"{tool} round {rnd}: {err}")
+                    print(failures[-1], file=sys.stderr, flush=True)
+                    rounds[tool].append(dict.fromkeys((m for m, _, _ in METRICS), None))
+            report()
+    finally:
+        if mmapurl_ready:
+            try:
+                s3(env, a.endpoint, "DELETE", MMAPURL_URL.removeprefix("s3://"))
+            except (subprocess.SubprocessError, RuntimeError) as err:
+                print(f"mmapurl cleanup: {err}", file=sys.stderr, flush=True)
+
+    print(table(report()))
+    if failures:
+        print("\nFailed runs (their metrics are null):\n")
+        print("\n".join(f"- {f}" for f in failures))
+        return 1
     return 0
 
 

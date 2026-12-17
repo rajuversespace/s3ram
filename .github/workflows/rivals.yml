@@ -69,8 +69,13 @@ jobs:
             echo
             echo "Same RustFS ($S3RAM_ENDPOINT, data on tmpfs), 256 MiB, 1 MiB pages/blocks, 64-page client cache."
             echo "s3ram reads with GetPart (a RustFS extension); s3backer and mmapurl use plain GET/PUT."
-            echo "mmapurl is read-only (write metrics n/a); its cache is fixed at 128 MiB."
-            echo "s3backer hot byte ops: mean over 200k per pass (each is a FUSE round trip)."
+            echo "s3backer 2.1.6, FUSE, defaults except block size and block cache size: \`s3backer\` keeps its"
+            echo "default kernel page cache in front (unbounded); \`s3backer-directio\` adds --directIO."
+            echo "Its seq_write includes close(), which waits for write-back (s3backer's fsync is a no-op)."
+            echo "s3backer hot byte ops: mean over the first 200k of the harness's 2M addresses per pass."
+            echo "mmapurl ignores the page and cache settings (compile-time): 4 KiB pages, read ahead once a"
+            echo "256 KiB or 32 MiB region fills, 128 MiB loaded cap; its cold_4k and mixed_4k are marked (nc),"
+            echo "not comparable. It is read-only, so write metrics are n/a."
             echo
             python3 rust/bench/rivals/compare.py --endpoint "$S3RAM_ENDPOINT" --rounds "$ROUNDS" --ram \
               --harness rust/bench/harness/target/release/s3ram-bench \

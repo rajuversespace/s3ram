@@ -12,11 +12,13 @@
 use serde_json::{Map, Value, json};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
+use std::os::fd::IntoRawFd;
 use std::os::unix::fs::FileExt;
 use std::process::Command;
 use std::time::Instant;
 
 const MIB: usize = 1 << 20;
+const HOT_ADDRS: usize = 2_000_000;
 
 struct Rng(u64);
 impl Rng {
@@ -65,6 +67,16 @@ impl FileMem {
     }
 }
 
+impl FileMem {
+    /// Close with the error checked (dropping a File ignores close's result).
+    fn close(&mut self) {
+        let old = std::mem::replace(&mut self.file, File::open("/dev/null").expect("/dev/null"));
+        // SAFETY: the fd is owned by `old`, which into_raw_fd gives up; closed exactly once.
+        let rc = unsafe { libc::close(old.into_raw_fd()) };
+        assert_eq!(rc, 0, "close: {}", std::io::Error::last_os_error());
+    }
+}
+
 impl Mem for FileMem {
     fn writable(&self) -> bool {
         true
@@ -75,13 +87,17 @@ impl Mem for FileMem {
     fn write(&mut self, addr: usize, data: &[u8]) {
         self.file.write_all_at(data, addr as u64).expect("pwrite");
     }
+    /// fsync, then close and reopen: s3backer's fsync is a no-op, its FUSE flush (sent on
+    /// close) is what waits until every dirty block is written to S3.
     fn flush(&mut self) {
         self.file.sync_all().expect("fsync");
+        self.close();
+        self.file = Self::open(&self.path);
     }
     fn drop_cache(&mut self) {
         self.flush();
         // close before the remount: an open file keeps the mount busy
-        self.file = File::open("/dev/null").expect("/dev/null");
+        self.close();
         let ok = Command::new("sh")
             .args(["-c", &self.drop_cmd])
             .status()
@@ -248,13 +264,16 @@ fn run_once(
         ram.read(a, &mut one);
     }
     let mut shadow = shadow;
-    let addrs: Vec<usize> = (0..hot_ops).map(|_| rng.below(hot_bytes)).collect();
+    // the harness's 2M addresses, so the rng state (evict-write addresses) matches; time a prefix
+    let all: Vec<usize> = (0..HOT_ADDRS).map(|_| rng.below(hot_bytes)).collect();
+    let addrs = &all[..hot_ops.min(HOT_ADDRS)];
+    let hot_ops = addrs.len();
     let mut best_read = f64::MAX;
     let mut best_write = f64::MAX;
     for _ in 0..5 {
         let t = Instant::now();
         let mut sink = 0u64;
-        for &a in &addrs {
+        for &a in addrs {
             ram.read(a, &mut one);
             sink = sink.wrapping_add(one[0] as u64);
         }
