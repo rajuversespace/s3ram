@@ -39,6 +39,13 @@ A failing report is not the end: it tells you which metric got worse. Fix that, 
 request why the trade is worth it; the maintainer decides, and the rule only changes in its own
 pull request.
 
+## RustFS server updates
+
+The Metrics check runs against a pinned RustFS commit (`RUSTFS_SHA` in `metrics.yml`). Daily, the
+**RustFS bump** workflow builds the fork branch's head next to the pinned commit and runs the same
+s3ram build against both (`bench/server_ab.py`, 7 rounds). If no metric is worse beyond its margin,
+it opens a pull request moving the pin, with the table in its body; it lands like any other change.
+
 ## Review and merge
 
 `main` is protected: nobody pushes to it directly, the maintainer included. Every change, releases

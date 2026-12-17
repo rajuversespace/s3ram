@@ -1,0 +1,127 @@
+name: RustFS bump
+
+# Daily: if the RustFS fork branch moved past the commit pinned in metrics.yml, build both
+# commits, A/B them with the same s3ram build (bench/server_ab.py: no metric worse beyond its
+# margin), and on pass open a pull request that moves the pin. Pull requests opened with
+# GITHUB_TOKEN do not trigger the required checks, so the PR needs secret S3RAM_BOT_TOKEN
+# (fine-grained PAT: contents, pull requests and workflows write); without it the run stops
+# after the A/B, with the table in the job summary.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: RustFS fork branch or full commit sha (default feat/get-part-handler)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustfs-bump
+  cancel-in-progress: false
+
+env:
+  RUSTFS_REPO: rajuversespace/rustfs
+  RUSTFS_BRANCH: feat/get-part-handler
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Pinned and candidate RustFS commits
+        id: sha
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          old=$(sed -n 's/^  RUSTFS_SHA: *\([0-9a-f]\{40\}\).*/\1/p' .github/workflows/metrics.yml)
+          ref="${REF:-$RUSTFS_BRANCH}"
+          if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            new="$ref"
+          else
+            new=$(git ls-remote "https://github.com/$RUSTFS_REPO" "refs/heads/$ref" | cut -f1)
+          fi
+          if [ -z "$old" ] || [ -z "$new" ]; then
+            echo "cannot resolve pinned ($old) or candidate ($ref -> $new) commit"; exit 1
+          fi
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          if [ "$old" = "$new" ]; then
+            echo "RustFS $ref is at the pinned commit ${old:0:10}: nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: RustFS old (pinned) on 9102
+        if: steps.sha.outputs.skip != 'true'
+        uses: ./.github/actions/rustfs
+        with:
+          repo: ${{ env.RUSTFS_REPO }}
+          sha: ${{ steps.sha.outputs.old }}
+          port: "9102"
+
+      - name: RustFS new (candidate) on 9103
+        if: steps.sha.outputs.skip != 'true'
+        uses: ./.github/actions/rustfs
+        with:
+          repo: ${{ env.RUSTFS_REPO }}
+          sha: ${{ steps.sha.outputs.new }}
+          port: "9103"
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.sha.outputs.skip != 'true'
+
+      - name: A/B (same s3ram build against both servers)
+        if: steps.sha.outputs.skip != 'true'
+        working-directory: rust
+        env:
+          OLD: ${{ steps.sha.outputs.old }}
+          NEW: ${{ steps.sha.outputs.new }}
+        run: |
+          rc=0
+          python3 bench/server_ab.py --old http://127.0.0.1:9102 --new http://127.0.0.1:9103 \
+            --rounds 7 --out bench/server-ab.json || rc=$?
+          {
+            echo "### RustFS ${OLD:0:10} (old) vs ${NEW:0:10} (new), 7 rounds, best round each"
+            echo
+            jq -r .table bench/server-ab.json
+            echo
+            echo "Verdict: **$(jq -r .verdict bench/server-ab.json)** (no metric worse beyond its margin)."
+          } | tee -a "$GITHUB_STEP_SUMMARY" > ~/ab.md
+          exit "$rc"
+
+      - name: Pull request moving the pin
+        if: steps.sha.outputs.skip != 'true'
+        env:
+          BOT_TOKEN: ${{ secrets.S3RAM_BOT_TOKEN }}
+          NEW: ${{ steps.sha.outputs.new }}
+        run: |
+          if [ -z "$BOT_TOKEN" ]; then
+            echo "No S3RAM_BOT_TOKEN secret: A/B passed, no pull request opened." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="rustfs/bump-${NEW:0:10}"
+          git remote set-url origin "https://x-access-token:${BOT_TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "Branch $branch already exists: pull request already proposed." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git switch -c "$branch"
+          sed -i "s/^\(  RUSTFS_SHA: *\)[0-9a-f]\{40\}/\1$NEW/" .github/workflows/metrics.yml
+          git diff --quiet && { echo "pin line not found in metrics.yml"; exit 1; }
+          git -c user.name=rajuversespace -c user.email=246842698+rajuversespace@users.noreply.github.com \
+            commit -qam "ci: bump RustFS to ${NEW:0:10}"
+          git push -q origin "$branch"
+          { echo "Moves the pinned RustFS to $RUSTFS_REPO@$NEW: measured no slower than the current pin."; echo; cat ~/ab.md; } > ~/body.md
+          GH_TOKEN="$BOT_TOKEN" gh pr create --base main --head "$branch" \
+            --title "ci: bump RustFS to ${NEW:0:10}" --body-file ~/body.md
+
+      - name: RustFS logs on failure
+        if: failure()
+        run: tail -50 ~/rustfs-9102.log ~/rustfs-9103.log 2>/dev/null || true
