@@ -6,6 +6,7 @@
     uv run bench/release.py 0.2.0 [--rounds 3] [--endpoint http://127.0.0.1:9102]
     uv run bench/release.py --ram-only     # re-measure the real-RAM yardstick, re-render RELEASES.md
     uv run bench/release.py --remeasure    # re-run every release with today's harness (like with like)
+    uv run bench/release.py --check        # a contributor's gate: no release, writes bench/pr-check.json
 
 Refuses to run on battery power or on a busy machine (numbers would be noise); --force overrides.
 
@@ -13,7 +14,8 @@ Refuses to run on battery power or on a busy machine (numbers would be noise); -
 2. Builds the benchmark harness against the working tree and against every release tag; all use
    the current harness, so they are measured the same way.
 3. Runs the candidate and EVERY old release interleaved for --rounds rounds (default 5) on the
-   same server; every run asserts correctness.
+   same server; every run asserts correctness. Each build is scored by its best round per metric
+   (background load only slows a run down, so the best round is the least disturbed).
 4. QA rule: on every metric the candidate is no worse than the best old release (within that
    metric's noise margin), and on at least one it beats every old release beyond the margin.
 5. Measures the same phases on plain memory (bench/ram.json): every release is shown against it.
@@ -28,15 +30,17 @@ import json
 import os
 import re
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from pr_check import source_hash
+
 RUST = Path(__file__).resolve().parents[1]
 REPO = RUST.parent
 HARNESS = RUST / "bench" / "harness"
+BENCH = RUST / "bench"
 RELEASES = RUST / "bench" / "releases"
 AUTHOR = ["-c", "user.name=rajuversespace", "-c", "user.email=246842698+rajuversespace@users.noreply.github.com"]
 
@@ -146,7 +150,7 @@ def remeasure(rounds: int, endpoint: str) -> None:
         record["remeasured"] = {
             "date": today,
             "harness": harness_rev,
-            "metrics": {k: statistics.median(r[k] for r in runs[tag]) for k, *_ in METRICS},
+            "metrics": best_of(runs[tag]),
         }
         f.write_text(json.dumps(record, indent=2) + "\n")
     render_releases()
@@ -236,6 +240,39 @@ def render_releases() -> None:
     (RUST / "RELEASES.md").write_text("\n".join(lines))
 
 
+def best_of(runs: list[dict[str, float]]) -> dict[str, float]:
+    """Each metric's best value across rounds (max if higher is better, else min)."""
+    return {k: (max if hi else min)(r[k] for r in runs) for k, _, hi, _ in METRICS}
+
+
+def qa(baselines: list[str], old: dict[str, dict[str, float]], b: dict[str, float]) -> tuple[dict, bool]:
+    worse, better, changes = [], [], {}
+    print(f"   {'metric':<16}{'best baseline':>22}{'candidate':>12}{'change':>9}")
+    for k, unit, higher, tol in METRICS:
+        best_tag = (max if higher else min)(baselines, key=lambda t: old[t][k])
+        best = old[best_tag][k]
+        ratio = b[k] / best if higher else best / b[k]
+        status = "WORSE" if ratio < 1 - tol else ("better" if ratio > 1 + tol else "same")
+        (worse if status == "WORSE" else better if status == "better" else []).append(k)
+        changes[k] = {
+            "best_old": best,
+            "best_old_release": best_tag,
+            "new": b[k],
+            "change_pct": round((ratio - 1) * 100, 1),
+            "status": status,
+            "margin_pct": round(tol * 100),
+        }
+        print(f"   {k:<16}{best:>12.2f} {best_tag:>9}{b[k]:>12.2f}{(ratio - 1) * 100:>+8.1f}%  {status} ({unit})")
+    if worse or not better:
+        print(f"   FAIL: {'worse than a baseline: ' + ', '.join(worse) if worse else 'no metric beat every baseline beyond its margin'}")
+    return changes, not worse and bool(better)
+
+
+def tree(ref: str) -> str:
+    """The git tree id of rust/src at `ref` (same id = same library code)."""
+    return sh("git", "rev-parse", f"{ref}:rust/src", cwd=REPO).strip()
+
+
 def main() -> int:
     if sys.argv[1] == "--remeasure":
         print(f"re-measuring {len(release_tags())} releases with the current harness")
@@ -251,14 +288,18 @@ def main() -> int:
         render_releases()
         print((RUST / "RELEASES.md").read_text())
         return 0
-    version = sys.argv[1]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        sys.exit("version must be X.Y.Z")
+    check = sys.argv[1] == "--check"
+    version = "check" if check else sys.argv[1]
+    if not check and not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        sys.exit("version must be X.Y.Z, or --check")
     rounds, endpoint = int(opt("--rounds", "5")), opt("--endpoint", "http://127.0.0.1:9102")
     olds = release_tags()
     base = olds[-1] if olds else None
     if f"rust-v{version}" in olds:
         sys.exit(f"rust-v{version} already released")
+    baselines = list(olds)
+    if check and base and tree("main") != tree(base):
+        baselines.append("main")  # merged but not yet released work must not regress either
 
     quiet_machine()
     print("1. checks: fmt, clippy, tests")
@@ -270,28 +311,55 @@ def main() -> int:
 
     scratch = Path(tempfile.mkdtemp(prefix="s3ram-release-"))
     try:
-        print(f"2. build: candidate {version} and every old release ({', '.join(olds) or 'none: first release'})")
+        print(f"2. build: candidate and every baseline ({', '.join(baselines) or 'none: first release'})")
         b_bin = build_harness(RUST, scratch / "target-candidate")
         old_bins = {}
-        for tag in olds:
-            sh("git", "worktree", "add", "--quiet", "--detach", str(scratch / tag), tag, cwd=REPO)
-            old_bins[tag] = build_harness(scratch / tag / RUST.name, scratch / f"target-{tag}")
+        for ref in baselines:
+            sh("git", "worktree", "add", "--quiet", "--detach", str(scratch / ref), ref, cwd=REPO)
+            old_bins[ref] = build_harness(scratch / ref / RUST.name, scratch / f"target-{ref}")
 
-        print(f"3. measure: {rounds} rounds, all releases interleaved on the same server")
-        old_runs: dict[str, list[dict[str, float]]] = {t: [] for t in olds}
+        print(f"3. measure: {rounds} rounds, all builds interleaved on the same server")
+        old_runs: dict[str, list[dict[str, float]]] = {t: [] for t in baselines}
         b_runs = []
         for i in range(rounds):
-            for tag in olds:
-                old_runs[tag].append(run(old_bins[tag], endpoint))
+            for ref in baselines:
+                old_runs[ref].append(run(old_bins[ref], endpoint))
             b_runs.append(run(b_bin, endpoint))
             print(f"   round {i + 1}/{rounds} done")
-        ram = measure_ram(b_bin)
+        ram = None if check else measure_ram(b_bin)
     finally:
-        for tag in olds:
-            subprocess.run(["git", "worktree", "remove", "--force", str(scratch / tag)], check=False, cwd=REPO, capture_output=True)
+        for ref in baselines:
+            subprocess.run(["git", "worktree", "remove", "--force", str(scratch / ref)], check=False, cwd=REPO, capture_output=True)
         shutil.rmtree(scratch, ignore_errors=True)
 
-    b = {k: statistics.median(r[k] for r in b_runs) for k, *_ in METRICS}
+    b = best_of(b_runs)
+    print("4. QA rule: no metric worse than the best baseline, at least one better than all of them")
+    print("   (each build scored by its best round: background load only ever slows a run down)")
+    changes, passed = {}, True
+    old: dict[str, dict[str, float]] = {}
+    if baselines:
+        old = {t: best_of(old_runs[t]) for t in baselines}
+        changes, passed = qa(baselines, old, b)
+    else:
+        for k, unit, *_ in METRICS:
+            print(f"   {k:<16}{b[k]:>14.2f} ({unit})")
+    print("   PASS" if passed else "")
+
+    if check:
+        report = {
+            "date": datetime.date.today().isoformat(),
+            "source_hash": source_hash(),
+            "rounds": rounds,
+            "baselines": baselines,
+            "verdict": "pass" if passed else "fail",
+            "vs_all": changes,
+            "baseline_metrics": old,
+        }
+        (BENCH / "pr-check.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(f"5. wrote bench/pr-check.json (verdict: {report['verdict']}): commit it with your change")
+        return 0 if passed else 1
+    if not passed:
+        return 1
     codename = next_codename()
     record: dict = {
         "version": version,
@@ -300,38 +368,9 @@ def main() -> int:
         "base": base,
         "metrics": b,
         "ram": ram,
+        "vs_all": changes,
+        "old_releases": old,
     }
-    print("4. QA rule: no metric worse than the best old release, at least one better than all of them")
-    if olds:
-        old = {t: {k: statistics.median(r[k] for r in old_runs[t]) for k, *_ in METRICS} for t in olds}
-        worse, better, changes = [], [], {}
-        print(f"   {'metric':<16}{'best old':>22}{version:>12}{'change':>9}")
-        for k, unit, higher, tol in METRICS:
-            best_tag = (max if higher else min)(olds, key=lambda t: old[t][k])
-            best = old[best_tag][k]
-            ratio = b[k] / best if higher else best / b[k]
-            status = "WORSE" if ratio < 1 - tol else ("better" if ratio > 1 + tol else "same")
-            (worse if status == "WORSE" else better if status == "better" else []).append(k)
-            changes[k] = {
-                "best_old": best,
-                "best_old_release": best_tag,
-                "new": b[k],
-                "change_pct": round((ratio - 1) * 100, 1),
-                "status": status,
-                "margin_pct": round(tol * 100),
-            }
-            print(f"   {k:<16}{best:>12.2f} {best_tag:>9}{b[k]:>12.2f}{(ratio - 1) * 100:>+8.1f}%  {status} ({unit})")
-        record["vs_all"] = changes
-        record["old_releases"] = old
-        if worse or not better:
-            print(
-                f"   FAIL: {'worse than an old release: ' + ', '.join(worse) if worse else 'no metric beat every old release beyond its margin'}"
-            )
-            return 1
-    else:
-        for k, unit, *_ in METRICS:
-            print(f"   {k:<16}{b[k]:>14.2f} ({unit})")
-    print("   PASS")
 
     print(f"5. release rust-v{version}")
     RELEASES.mkdir(exist_ok=True)
