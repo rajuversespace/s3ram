@@ -66,6 +66,9 @@ A release that fails the rule does not ship. Passing releases get the next sci-f
 (*Escape Velocity 11.2*, *Gravity 9.81*, ...), and their numbers go into `RELEASES.md` next to
 real RAM measured on the same machine.
 
+Pushing a release tag runs the Release workflow: it re-runs the checks on the tagged commit and
+publishes the GitHub Release with the release's numbers against the previous release and real RAM.
+
 To measure your change yourself you need an S3 endpoint that serves `GetPart`; the live tests
 and the benchmark read it from `S3RAM_ENDPOINT` / `--endpoint`. Include your numbers in the PR;
 the maintainer's head-to-head run decides.

@@ -1,0 +1,62 @@
+name: Release
+
+# The speed gate (rust/bench/release.py) runs locally against a GetPart server and tags the
+# release only if it passes the QA rule. This workflow publishes the tagged release: it re-runs
+# the checks on the tagged commit and turns the committed metrics into the GitHub Release page.
+
+on:
+  push:
+    tags: ["rust-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to (re)publish, e.g. rust-v0.3.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Library
+        working-directory: rust
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Notes come from main: release records gain codenames and re-measured numbers after their tag.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Release notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 rust/bench/release_notes.py "$TAG" > notes.md
+          head -1 notes.md | sed 's/^# //' > title.txt
+          tail -n +3 notes.md > body.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$(cat title.txt)" --notes-file body.md
+          else
+            gh release create "$TAG" --verify-tag --title "$(cat title.txt)" --notes-file body.md
+          fi
