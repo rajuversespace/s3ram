@@ -1,2 +1,5 @@
 __pycache__/
 .venv/
+rust/target/
+rust/bench/bin/
+rust/bench/harness/target/
