@@ -4,13 +4,15 @@
 """Release a version of the s3ram Rust crate, only if it beats the last release.
 
     uv run bench/release.py 0.2.0 [--rounds 3] [--endpoint http://127.0.0.1:9102]
+    uv run bench/release.py --ram-only     # re-measure the real-RAM yardstick, re-render RELEASES.md
 
 1. Checks: cargo fmt --check, cargo clippy -D warnings, cargo test (live endpoint).
 2. Builds the benchmark harness against the working tree (B) and against the last release tag (A);
    both use the current harness, so they are measured the same way.
 3. Runs A and B interleaved for --rounds rounds; every run asserts correctness.
 4. QA rule: no metric worse than A beyond its tolerance, and at least one better beyond it.
-5. On pass: writes bench/releases/<version>.json, regenerates RELEASES.md, bumps Cargo.toml,
+5. Measures the same phases on plain memory (bench/ram.json): every release is shown against it.
+6. On pass: writes bench/releases/<version>.json, regenerates RELEASES.md, bumps Cargo.toml,
    commits and tags rust-v<version> locally. Never pushes.
 """
 
@@ -73,8 +75,21 @@ def build_harness(lib_root: Path, target: Path) -> Path:
     return target / "release" / "s3ram-bench"
 
 
-def run(binary: Path, endpoint: str) -> dict[str, float]:
-    return json.loads(sh(str(binary), "--reps", "1", "--endpoint", endpoint).strip().splitlines()[-1])
+def run(binary: Path, endpoint: str, *extra: str) -> dict[str, float]:
+    return json.loads(sh(str(binary), "--reps", "1", "--endpoint", endpoint, *extra).strip().splitlines()[-1])
+
+
+def measure_ram(binary: Path) -> dict[str, float]:
+    """The same phases on plain memory of this machine: the yardstick every release is shown against."""
+    ram = json.loads(sh(str(binary), "--reps", "3", "--backend", "ram").strip().splitlines()[-1])
+    (RUST / "bench" / "ram.json").write_text(json.dumps({"date": datetime.date.today().isoformat(), "metrics": ram}, indent=2) + "\n")
+    return ram
+
+
+def times_ram(value: float, ram: float, higher: bool) -> str:
+    """How many times worse than real RAM (1.0x = RAM speed)."""
+    ratio = ram / value if higher else value / max(ram, 1e-9)
+    return f"{ratio:,.0f}x" if ratio >= 10 else f"{ratio:.1f}x"
 
 
 def render_releases() -> None:
@@ -92,13 +107,41 @@ def render_releases() -> None:
         head,
         sep,
     ]
+    ram_file = RUST / "bench" / "ram.json"
+    ram = json.loads(ram_file.read_text()) if ram_file.exists() else None
+    if ram:
+        lines.append(f"| **real RAM** | {ram['date']} | " + " | ".join(f"**{ram['metrics'][k]:.2f}**" for k, *_ in METRICS) + " |")
     for r in rows:
         lines.append(f"| {r['version']} | {r['date']} | " + " | ".join(f"{r['metrics'][k]:.2f}" for k, *_ in METRICS) + " |")
+    if ram:
+        lines += [
+            "",
+            "## Compared with real RAM",
+            "",
+            "Times slower than plain memory on the same machine running the same phases (1.0x = RAM speed).",
+            'Real RAM\'s "cold" is a read after the CPU caches were flushed. Timer resolution is ~42 ns.',
+            "",
+            "| version | " + " | ".join(k for k, *_ in METRICS) + " |",
+            "|" + "---|" * (len(METRICS) + 1),
+        ]
+        for r in rows:
+            lines.append(
+                f"| {r['version']} | " + " | ".join(times_ram(r["metrics"][k], ram["metrics"][k], hi) for k, _, hi, _ in METRICS) + " |"
+            )
     lines += ["", "Each release's head-to-head numbers against its base are in `bench/releases/<version>.json`.", ""]
     (RUST / "RELEASES.md").write_text("\n".join(lines))
 
 
 def main() -> int:
+    if sys.argv[1] == "--ram-only":
+        scratch = Path(tempfile.mkdtemp(prefix="s3ram-ram-"))
+        try:
+            measure_ram(build_harness(RUST, scratch / "target"))
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        render_releases()
+        print((RUST / "RELEASES.md").read_text())
+        return 0
     version = sys.argv[1]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         sys.exit("version must be X.Y.Z")
@@ -129,13 +172,14 @@ def main() -> int:
             if a_bin:
                 a_runs.append(run(a_bin, endpoint))
             b_runs.append(run(b_bin, endpoint))
+        ram = measure_ram(b_bin)
     finally:
         if base:
             subprocess.run(["git", "worktree", "remove", "--force", str(scratch / "base")], check=False, cwd=REPO, capture_output=True)
         shutil.rmtree(scratch, ignore_errors=True)
 
     b = {k: statistics.median(r[k] for r in b_runs) for k, *_ in METRICS}
-    record: dict = {"version": version, "date": datetime.date.today().isoformat(), "base": base, "metrics": b}
+    record: dict = {"version": version, "date": datetime.date.today().isoformat(), "base": base, "metrics": b, "ram": ram}
     print("4. QA rule: none worse, at least one better")
     if a_runs:
         a = {k: statistics.median(r[k] for r in a_runs) for k, *_ in METRICS}

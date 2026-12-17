@@ -1,5 +1,8 @@
 //! S3 RAM benchmark: prints one JSON object of metrics (median of `--reps` runs).
 //! Correctness is asserted against a shadow copy in every phase; a mismatch panics.
+//!
+//! `--backend ram` runs the same phases against plain memory on this machine (the yardstick);
+//! its "cold" means evicted from the CPU caches, the closest real RAM has to a cold read.
 
 use s3ram::client::S3;
 use s3ram::ram::PagedRam;
@@ -49,8 +52,56 @@ fn median(mut xs: Vec<f64>) -> f64 {
     xs[xs.len() / 2]
 }
 
+/// The memory under test.
+trait Mem {
+    fn read(&mut self, addr: usize, out: &mut [u8]);
+    fn write(&mut self, addr: usize, data: &[u8]);
+    fn flush(&mut self);
+    /// Make the next access of every byte cold.
+    fn drop_cache(&mut self);
+}
+
+impl Mem for PagedRam {
+    fn read(&mut self, addr: usize, out: &mut [u8]) {
+        PagedRam::read(self, addr, out).expect("read");
+    }
+    fn write(&mut self, addr: usize, data: &[u8]) {
+        PagedRam::write(self, addr, data).expect("write");
+    }
+    fn flush(&mut self) {
+        PagedRam::flush(self).expect("flush");
+    }
+    fn drop_cache(&mut self) {
+        PagedRam::drop_cache(self).expect("drop_cache");
+    }
+}
+
+/// Plain memory. `drop_cache` streams through a buffer larger than the CPU caches.
+struct RealRam {
+    bytes: Vec<u8>,
+    thrash: Vec<u8>,
+}
+
+impl Mem for RealRam {
+    fn read(&mut self, addr: usize, out: &mut [u8]) {
+        out.copy_from_slice(&self.bytes[addr..addr + out.len()]);
+    }
+    fn write(&mut self, addr: usize, data: &[u8]) {
+        self.bytes[addr..addr + data.len()].copy_from_slice(data);
+    }
+    fn flush(&mut self) {}
+    fn drop_cache(&mut self) {
+        let mut sum = 0u8;
+        for chunk in self.thrash.chunks_mut(64) {
+            chunk[0] = chunk[0].wrapping_add(1);
+            sum = sum.wrapping_add(chunk[0]);
+        }
+        std::hint::black_box(sum);
+    }
+}
+
 fn run_once(
-    s3: &Arc<S3>,
+    ram: &mut dyn Mem,
     size: usize,
     page: usize,
     cache: usize,
@@ -58,35 +109,26 @@ fn run_once(
 ) -> Map<String, Value> {
     let mut m = Map::new();
     let mut rng = Rng(0x5EED_1716 + rep as u64);
-    let mut ram =
-        PagedRam::new(s3.clone(), &format!("bench-{rep}"), size, page, cache).expect("create");
-    if let Ok(w) = std::env::var("S3RAM_WORKERS") {
-        ram.workers = w.parse().unwrap();
-    }
-    if let Ok(r) = std::env::var("S3RAM_READAHEAD") {
-        ram.readahead = r.parse().unwrap();
-    }
     let shadow: Vec<u8> = (0..size).map(|_| rng.next() as u8).collect();
 
     // seq write: the whole RAM in 1 MiB writes, then flush.
     let t = Instant::now();
     for a in (0..size).step_by(MIB) {
-        ram.write(a, &shadow[a..(a + MIB).min(size)])
-            .expect("write");
+        ram.write(a, &shadow[a..(a + MIB).min(size)]);
     }
-    ram.flush().expect("flush");
+    ram.flush();
     m.insert(
         "seq_write".into(),
         json!(size as f64 / MIB as f64 / t.elapsed().as_secs_f64()),
     );
 
     // cold seq read: the whole RAM from storage.
-    ram.drop_cache().expect("drop");
+    ram.drop_cache();
     let mut buf = vec![0u8; MIB];
     let t = Instant::now();
     for a in (0..size).step_by(MIB) {
         let n = MIB.min(size - a);
-        ram.read(a, &mut buf[..n]).expect("read");
+        ram.read(a, &mut buf[..n]);
         assert_eq!(
             &buf[..n],
             &shadow[a..a + n],
@@ -102,10 +144,10 @@ fn run_once(
     let mut lat = Vec::new();
     let mut b4 = [0u8; 4096];
     for _ in 0..200 {
-        ram.drop_cache().expect("drop");
+        ram.drop_cache();
         let a = rng.below(size - 4096);
         let t = Instant::now();
-        ram.read(a, &mut b4).expect("read");
+        ram.read(a, &mut b4);
         lat.push(t.elapsed().as_secs_f64() * 1e6);
         assert_eq!(&b4[..], &shadow[a..a + 4096], "cold 4k mismatch at {a:#x}");
     }
@@ -118,7 +160,7 @@ fn run_once(
     let t = Instant::now();
     for _ in 0..ops {
         let a = rng.below(size - 4096);
-        ram.read(a, &mut b4).expect("read");
+        ram.read(a, &mut b4);
         assert_eq!(&b4[..], &shadow[a..a + 4096], "mixed mismatch at {a:#x}");
     }
     m.insert(
@@ -130,7 +172,7 @@ fn run_once(
     let hot_bytes = (cache * page).min(size);
     let mut one = [0u8; 1];
     for a in (0..hot_bytes).step_by(page) {
-        ram.read(a, &mut one).expect("warm");
+        ram.read(a, &mut one);
     }
     let mut shadow = shadow;
     let n = 2_000_000;
@@ -141,14 +183,14 @@ fn run_once(
         let t = Instant::now();
         let mut sink = 0u64;
         for &a in &addrs {
-            ram.read(a, &mut one).expect("hot read");
+            ram.read(a, &mut one);
             sink = sink.wrapping_add(one[0] as u64);
         }
         best_read = best_read.min(t.elapsed().as_secs_f64() * 1e9 / n as f64);
         std::hint::black_box(sink);
         let t = Instant::now();
         for (i, &a) in addrs.iter().enumerate() {
-            ram.write(a, &[i as u8]).expect("hot write");
+            ram.write(a, &[i as u8]);
         }
         best_write = best_write.min(t.elapsed().as_secs_f64() * 1e9 / n as f64);
     }
@@ -164,7 +206,7 @@ fn run_once(
         for i in 0..reps {
             let a = (i % (hot_bytes / MIB).max(1)) * MIB;
             let len = MIB.min(hot_bytes - a);
-            ram.read(a, &mut buf[..len]).expect("copy");
+            ram.read(a, &mut buf[..len]);
         }
         best_copy = best_copy
             .max(reps as f64 * MIB as f64 / (1u64 << 30) as f64 / t.elapsed().as_secs_f64());
@@ -174,13 +216,13 @@ fn run_once(
     // evict write: 1-byte writes to pages not resident while the cache is full of dirty pages,
     // so each write first evicts a dirty page.
     for a in (0..hot_bytes).step_by(page) {
-        ram.write(a, &[shadow[a]]).expect("dirty the cache");
+        ram.write(a, &[shadow[a]]);
     }
     let mut lat = Vec::new();
     for i in 0..200 {
         let a = hot_bytes + rng.below(size - hot_bytes);
         let t = Instant::now();
-        ram.write(a, &[i as u8]).expect("evict write");
+        ram.write(a, &[i as u8]);
         lat.push(t.elapsed().as_secs_f64() * 1e6);
         shadow[a] = i as u8;
     }
@@ -188,17 +230,16 @@ fn run_once(
     m.insert("evict_write_p50".into(), json!(lat[lat.len() / 2]));
 
     // correctness: everything survives a flush and a cold reload.
-    ram.drop_cache().expect("drop");
+    ram.drop_cache();
     for a in (0..size).step_by(MIB) {
         let n = MIB.min(size - a);
-        ram.read(a, &mut buf[..n]).expect("verify");
+        ram.read(a, &mut buf[..n]);
         assert_eq!(
             &buf[..n],
             &shadow[a..a + n],
             "final verify mismatch at {a:#x}"
         );
     }
-    ram.free().expect("free");
     m
 }
 
@@ -209,17 +250,35 @@ fn main() {
     let cache = arg("--cache-pages", "64").parse::<usize>().unwrap();
     let reps = arg("--reps", "3").parse::<usize>().unwrap();
 
-    let s3 = Arc::new(S3::new(
-        &endpoint,
-        "s3ram-bench",
-        &std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_else(|_| "rfsdemo".into()),
-        &std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_else(|_| "rfsdemo-secret-key".into()),
-    ));
-    s3.ensure_bucket().expect("bucket");
-
-    let runs: Vec<Map<String, Value>> = (0..reps)
-        .map(|r| run_once(&s3, size, page, cache, r))
-        .collect();
+    let backend = arg("--backend", "s3");
+    let runs: Vec<Map<String, Value>> = if backend == "ram" {
+        (0..reps)
+            .map(|r| {
+                let mut ram = RealRam {
+                    bytes: vec![0; size],
+                    thrash: vec![0; 512 * MIB],
+                };
+                run_once(&mut ram, size, page, cache, r)
+            })
+            .collect()
+    } else {
+        let s3 = Arc::new(S3::new(
+            &endpoint,
+            "s3ram-bench",
+            &std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_else(|_| "rfsdemo".into()),
+            &std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_else(|_| "rfsdemo-secret-key".into()),
+        ));
+        s3.ensure_bucket().expect("bucket");
+        (0..reps)
+            .map(|r| {
+                let mut ram = PagedRam::new(s3.clone(), &format!("bench-{r}"), size, page, cache)
+                    .expect("create");
+                let m = run_once(&mut ram, size, page, cache, r);
+                ram.free().expect("free");
+                m
+            })
+            .collect()
+    };
     let now: Map<String, Value> = METRICS
         .iter()
         .map(|(k, ..)| {
