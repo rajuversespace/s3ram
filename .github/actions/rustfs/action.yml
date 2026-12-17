@@ -47,6 +47,7 @@ runs:
         RUSTFS_SECRET_KEY: rfsdemo-secret-key
         RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
         RUSTFS_DRIVE_SYNC_ENABLE: "false"
+        RUSTFS_CONSOLE_ENABLE: "false"
       run: |
         mkdir -p /dev/shm/rustfs-"$PORT"
         nohup ~/rustfs-bin/"$SHA"/rustfs --address 127.0.0.1:"$PORT" /dev/shm/rustfs-"$PORT" > ~/rustfs-"$PORT".log 2>&1 &
