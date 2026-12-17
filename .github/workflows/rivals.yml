@@ -52,7 +52,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/rivals
-          key: rivals-${{ runner.os }}-${{ hashFiles('rust/bench/rivals/setup.sh', 'rust/bench/rivals/mmapurl.patch') }}
+          key: rivals-${{ runner.os }}-${{ hashFiles('rust/bench/rivals/setup.sh', 'rust/bench/rivals/mmapurl.patch', 'rust/bench/rivals/mmapurl.Cargo.lock') }}
 
       - name: Build rivals, harness and driver
         run: |

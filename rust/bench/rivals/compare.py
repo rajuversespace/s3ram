@@ -156,6 +156,8 @@ def main() -> int:
             cmd = [a.driver, "--backend", "mmapurl", "--lib", str(rivals / "lib" / "libmmapurl.so")]
             return run_json([*cmd, "--url", MMAPURL_URL, *shape], e)
         if tool in S3BACKERS:
+            if not s3backer_ready:
+                raise RuntimeError("s3backer bucket was not created")
             e = s3backer_env(tool, rnd)
             ctl = str(HERE / "s3backer.sh")
             try:
@@ -181,6 +183,7 @@ def main() -> int:
         return results
 
     mmapurl_ready = False
+    s3backer_ready = False
     try:
         if "mmapurl" in tools:
             try:
@@ -195,7 +198,12 @@ def main() -> int:
                 failures.append(f"mmapurl setup: {err}")
                 print(failures[-1], file=sys.stderr, flush=True)
         if any(t in S3BACKERS for t in tools):
-            s3(env, a.endpoint, "PUT", "rivals-s3backer")
+            try:
+                s3(env, a.endpoint, "PUT", "rivals-s3backer")
+                s3backer_ready = True
+            except (subprocess.SubprocessError, OSError, RuntimeError) as err:
+                failures.append(f"s3backer setup: {err}")
+                print(failures[-1], file=sys.stderr, flush=True)
 
         for rnd in range(a.rounds):
             order = tools[rnd % len(tools) :] + tools[: rnd % len(tools)]
