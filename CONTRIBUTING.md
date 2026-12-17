@@ -56,11 +56,13 @@ Speed is measured, not argued. A maintainer runs the release gate locally:
 cd rust && uv run bench/release.py X.Y.Z
 ```
 
-It runs the checks and the live tests, rebuilds the last release from its tag with the current
-benchmark, runs both head to head on the same server, and applies the **QA rule**:
+It runs the checks and the live tests, rebuilds **every** earlier release from its tag with the
+current benchmark, runs them all interleaved with the candidate on the same server (5 rounds), and
+applies the **QA rule**:
 
-- no metric worse than the last release beyond its noise tolerance, and
-- at least one metric better beyond it.
+- on every metric, no worse than the best earlier release (within a 5% noise margin; 15% for
+  p99 latency), and
+- on at least one metric, better than all earlier releases beyond that margin.
 
 A release that fails the rule does not ship. Passing releases get the next sci-fi codename
 (*Escape Velocity 11.2*, *Gravity 9.81*, ...), and their numbers go into `RELEASES.md` next to

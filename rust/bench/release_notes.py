@@ -35,7 +35,19 @@ def main() -> int:
     r = json.loads((BENCH / "releases" / f"{version}.json").read_text())
     name = f"s3ram rust v{version}" + (f" — {r['codename']}" if r.get("codename") else "")
     out = [f"# {name}", ""]
-    if r.get("vs_base"):
+    if r.get("vs_all"):
+        out += [
+            "Shipped because, run head to head against every earlier release on the same server, no metric",
+            "was worse than the best of them (within its noise margin) and at least one beat all of them.",
+            "",
+            f"| metric | best earlier release | v{version} | change |",
+            "|---|---|---|---|",
+        ]
+        for k, unit, _ in METRICS:
+            c = r["vs_all"][k]
+            mark = {"better": " **better than all**", "same": "", "WORSE": " WORSE"}[c["status"]]
+            out.append(f"| {k} ({unit}) | {c['best_old']:.2f} ({c['best_old_release']}) | {c['new']:.2f} | {c['change_pct']:+.1f}%{mark} |")
+    elif r.get("vs_base"):
         out += [
             f"Shipped because, run head to head against `{r['base']}` on the same server, no metric got worse",
             "beyond its noise tolerance and at least one got better (the QA rule).",
