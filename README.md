@@ -49,6 +49,29 @@ pages go back in the background, small cold reads use ranged `GetPart`. Every re
 head to head against the previous one and shown next to real RAM in
 [`rust/RELEASES.md`](rust/RELEASES.md).
 
+## How s3ram compares
+
+Other ways to use S3 as memory or as a disk, as their own READMEs and docs describe them:
+
+| | Approach | Read / write | Client cache | Platforms | License |
+|---|---|---|---|---|---|
+| **s3ram** | in-process memory, one multipart part per page, `GetPart` reads | read/write | LRU page cache, background write-back | Rust, Python | MIT or Apache-2.0 |
+| [s3backer](https://github.com/archiecobbs/s3backer) | FUSE file or NBD device, one object per block | read/write | block cache, write-back, read ahead | Linux, macOS | GPL-2.0+ |
+| [nbdkit S3 plugin](https://libguestfs.org/nbdkit-S3-plugin.1.html) | NBD device (Python, boto3), one object per block | read/write (read-only for a single object) | | | BSD-3-Clause |
+| [hypernbd](https://github.com/hyperfile/hypernbd) | nbdkit plugin, own copy-on-write object format | read/write, snapshots, optional WAL | local node cache | Linux (`nbd-client`) | Apache-2.0 |
+| [mmapurl](https://github.com/Noeda/mmapurl) | `mmap` of one object via userfaultfd, ranged `GET` | read-only | page eviction, sequential read ahead | 64-bit Linux | ISC |
+| [s3map](https://github.com/cbrewster/s3map) | `mmap` via userfaultfd, one object per chunk | read/write | periodic background flush | Linux | none stated |
+| [Mountpoint](https://github.com/awslabs/mountpoint-s3) (adjacent) | file system over objects | reads; writes new files sequentially, no edits | | Linux | Apache-2.0 |
+| [s3fs](https://github.com/s3fs-fuse/s3fs-fuse) (adjacent) | FUSE file system over objects | random writes rewrite the whole object | | Linux, macOS, FreeBSD | GPL-2.0 |
+
+Numbers will come from the [Rivals workflow](.github/workflows/rivals.yml) (first run pending):
+the benchmark harness phases against s3ram, s3backer and mmapurl on the same RustFS server, best of
+interleaved rounds, table in the job summary. s3ram reads with `GetPart`, a RustFS extension; the
+rivals use plain `GET`/`PUT`. s3backer runs twice: with its default kernel page cache in front, and
+with `--directIO` so its block cache (same size as s3ram's) is the only cache. mmapurl ignores the
+page and cache settings (4 KiB pages, its own read ahead, 128 MiB cap), so its cold 4 KiB and mixed
+reads are marked not comparable; it is read-only, so its write metrics are n/a.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for scope, use cases and the rules every change follows.
