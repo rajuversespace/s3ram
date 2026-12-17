@@ -58,3 +58,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for scope, use cases and the rules every 
 No. A cold 4 KiB read is ~0.8 ms, thousands of times slower than DRAM. It fits as a slow
 overflow tier behind the local cache, or as a swap backend through a block device on Linux.
 With syncs off, data is not durable: treat it like memory and expect to lose it.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Unless you say otherwise, any contribution you submit is dual licensed the same way.

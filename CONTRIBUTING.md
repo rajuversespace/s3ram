@@ -45,6 +45,8 @@ Not sure? Open an issue describing the use case before writing code.
    locked behaviour on purpose, say which test and why, and replace it in the same PR.
 4. **One change per PR**, small and focused; conventional commit titles (`fix:`, `feat:`, `perf:`).
 5. **No secrets** in code, issues or logs.
+6. **License**: by contributing you agree your work is dual licensed under MIT OR Apache-2.0,
+   like the rest of the project.
 
 ## Performance changes and releases
 

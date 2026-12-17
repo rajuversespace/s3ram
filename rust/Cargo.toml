@@ -3,6 +3,8 @@ name = "s3ram"
 version = "0.2.0"
 edition = "2024"
 description = "Paged RAM backed by an unfinished S3 multipart upload (UploadPart writes, GetPart reads)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rajuversespace/s3ram"
 publish = false
 
 [dependencies]
