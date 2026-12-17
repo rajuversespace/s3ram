@@ -6,6 +6,7 @@
     uv run bench/release.py 0.2.0 [--rounds 3] [--endpoint http://127.0.0.1:9102]
     uv run bench/release.py --ram-only     # re-measure the real-RAM yardstick, re-render RELEASES.md
     uv run bench/release.py --remeasure    # re-run every release with today's harness (like with like)
+    uv run bench/release.py --tag 0.2.0    # after the release pull request is merged: tag it on main
     uv run bench/release.py --check        # a contributor's gate: no release, writes bench/pr-check.json
 
 Refuses to run on battery power or on a busy machine (numbers would be noise); --force overrides.
@@ -19,8 +20,9 @@ Refuses to run on battery power or on a busy machine (numbers would be noise); -
 4. QA rule: on every metric the candidate is no worse than the best old release (within that
    metric's noise margin), and on at least one it beats every old release beyond the margin.
 5. Measures the same phases on plain memory (bench/ram.json): every release is shown against it.
-6. On pass: writes bench/releases/<version>.json, regenerates RELEASES.md, bumps Cargo.toml,
-   commits and tags rust-v<version> locally. Never pushes.
+6. On pass: writes bench/releases/<version>.json, regenerates RELEASES.md, bumps Cargo.toml and
+   commits on branch release/v<version>. Never pushes. main is protected: the release lands by
+   pull request, then `--tag <version>` tags the merged commit and the tag push publishes it.
 """
 
 from __future__ import annotations
@@ -274,6 +276,8 @@ def tree(ref: str) -> str:
 
 
 def main() -> int:
+    if sys.argv[1] == "--tag":
+        return tag(sys.argv[2])
     if sys.argv[1] == "--remeasure":
         print(f"re-measuring {len(release_tags())} releases with the current harness")
         remeasure(int(opt("--rounds", "3")), opt("--endpoint", "http://127.0.0.1:9102"))
@@ -379,10 +383,25 @@ def main() -> int:
     cargo = RUST / "Cargo.toml"
     cargo.write_text(re.sub(r'(?m)^version = "[^"]+"', f'version = "{version}"', cargo.read_text(), count=1))
     sh("cargo", "check", "--quiet")
+    # main only changes through pull requests: commit on a release branch, tag after the merge.
+    sh("git", "switch", "--quiet", "-c", f"release/v{version}", cwd=REPO)
     sh("git", "add", "rust", cwd=REPO)
     sh("git", *AUTHOR, "commit", "--quiet", "-m", f'release(rust): v{version} "{codename}"', cwd=REPO)
+    print(f"   committed on branch release/v{version}: push it, open a pull request, merge it, then run")
+    print(f"   `uv run bench/release.py --tag {version}` on the updated main and push the tag")
+    return 0
+
+
+def tag(version: str) -> int:
+    """Tag the merged release commit on main (the Release workflow publishes on the tag push)."""
+    if sh("git", "branch", "--show-current", cwd=REPO).strip() != "main":
+        sys.exit("run --tag on main, after the release pull request is merged and pulled")
+    record = RELEASES / f"{version}.json"
+    if not record.exists():
+        sys.exit(f"{record.relative_to(REPO)} is not on main: merge the release pull request first")
+    codename = json.loads(record.read_text())["codename"]
     sh("git", *AUTHOR, "tag", "-a", f"rust-v{version}", "-m", f's3ram rust v{version} "{codename}"', cwd=REPO)
-    print(f'   tagged rust-v{version} "{codename}" (local; not pushed)')
+    print(f'tagged rust-v{version} "{codename}": git push origin rust-v{version}')
     return 0
 
 

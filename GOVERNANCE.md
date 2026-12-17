@@ -44,11 +44,16 @@ pull request.
 
 ## Review and merge
 
+`main` is protected: nobody pushes to it directly, the maintainer included. Every change, releases
+too, lands through a pull request with the required checks green.
+
 - The maintainer re-runs `--check` on the pull request before merging; that result decides.
 - Bug fixes need a regression test that fails without the fix. No earlier test is weakened,
   skipped or deleted.
 - Releases are cut with `uv run bench/release.py X.Y.Z`, which applies the same rule against every
-  earlier release and gives each release the next sci-fi codename.
+  earlier release, gives the release the next sci-fi codename and commits it on a `release/vX.Y.Z`
+  branch. After that pull request is merged, `release.py --tag X.Y.Z` tags it on `main`, and pushing
+  the tag publishes the GitHub Release.
 
 ## Changing these rules
 
