@@ -1,0 +1,9 @@
+[project]
+name = "s3ram"
+version = "0.1.0"
+description = "An unfinished S3 multipart upload used as memory, via GetPart"
+requires-python = ">=3.12"
+dependencies = ["botocore>=1.35", "defusedxml>=0.7"]
+
+[tool.ruff]
+line-length = 140
