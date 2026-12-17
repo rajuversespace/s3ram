@@ -1,0 +1,93 @@
+name: Rivals
+
+# s3ram against s3backer and mmapurl on the same RustFS, same machine, same harness phases
+# (rust/bench/rivals). Numbers only: not a required check, never runs on pull requests.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Interleaved rounds (best round per metric counts)
+        default: "3"
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  S3RAM_ENDPOINT: http://127.0.0.1:9102
+
+jobs:
+  rivals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: RustFS pin (the one metrics.yml uses)
+        id: pin
+        run: |
+          sed -n 's/^  \(RUSTFS_REPO\): *\([^ ]*\).*/repo=\2/p; s/^  \(RUSTFS_SHA\): *\([0-9a-f]\{40\}\).*/sha=\2/p' \
+            .github/workflows/metrics.yml >> "$GITHUB_OUTPUT"
+
+      - name: RustFS (pinned commit, built once per commit, data on tmpfs)
+        uses: ./.github/actions/rustfs
+        with:
+          repo: ${{ steps.pin.outputs.repo }}
+          sha: ${{ steps.pin.outputs.sha }}
+          port: "9102"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Rival build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf automake libtool pkg-config fuse3 libfuse3-dev \
+            libcurl4-openssl-dev libexpat1-dev libssl-dev libzstd-dev zlib1g-dev
+          # mmapurl registers its mapping with userfaultfd from user space
+          sudo sysctl -w vm.unprivileged_userfaultfd=1
+
+      - name: Rivals (cached per pinned version)
+        uses: actions/cache@v4
+        with:
+          path: ~/rivals
+          key: rivals-${{ runner.os }}-${{ hashFiles('rust/bench/rivals/setup.sh', 'rust/bench/rivals/mmapurl.patch') }}
+
+      - name: Build rivals, harness and driver
+        run: |
+          rust/bench/rivals/setup.sh
+          cargo build -q --release --manifest-path rust/bench/harness/Cargo.toml
+          cargo build -q --release --manifest-path rust/bench/rivals/driver/Cargo.toml
+
+      - name: Compare
+        env:
+          ROUNDS: ${{ inputs.rounds || '3' }}
+        run: |
+          {
+            echo "## s3ram vs rivals (best of $ROUNDS interleaved rounds)"
+            echo
+            echo "Same RustFS ($S3RAM_ENDPOINT, data on tmpfs), 256 MiB, 1 MiB pages/blocks, 64-page client cache."
+            echo "s3ram reads with GetPart (a RustFS extension); s3backer and mmapurl use plain GET/PUT."
+            echo "mmapurl is read-only (write metrics n/a); its cache is fixed at 128 MiB."
+            echo "s3backer hot byte ops: mean over 200k per pass (each is a FUSE round trip)."
+            echo
+            python3 rust/bench/rivals/compare.py --endpoint "$S3RAM_ENDPOINT" --rounds "$ROUNDS" --ram \
+              --harness rust/bench/harness/target/release/s3ram-bench \
+              --driver rust/bench/rivals/driver/target/release/rivals-driver \
+              --json rivals.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rivals
+          path: rivals.json
+          if-no-files-found: ignore
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          tail -50 ~/rustfs-9102.log
+          tail -50 /tmp/rivals-*/s3backer/log || true
