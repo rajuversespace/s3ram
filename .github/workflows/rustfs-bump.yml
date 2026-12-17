@@ -8,7 +8,10 @@ name: RustFS bump
 # do not trigger the required checks, so `pr` needs secret S3RAM_BOT_TOKEN (fine-grained PAT:
 # contents, pull requests and workflows write); without it the run stops after the A/B.
 # A commit that failed the A/B is not re-measured on schedule (noise must not pass it on a retry);
-# a manual run measures it again.
+# a manual run measures it again. Only a rule failure is remembered (not a build error or crash),
+# and the marker is a cache entry: GitHub evicts it after 7 days unused, so a failed commit may be
+# re-measured about weekly. The verdict comes from the job that ran the candidate RustFS code, so
+# it is advisory: the bump pull request still needs the Metrics check and a human merge.
 
 on:
   schedule:
@@ -110,15 +113,19 @@ jobs:
           OLD: ${{ steps.sha.outputs.old }}
           NEW: ${{ steps.sha.outputs.new }}
         run: |
+          rm -f bench/server-ab.json  # only this run's report counts
           rc=0
           python3 bench/server_ab.py --old http://127.0.0.1:9102 --new http://127.0.0.1:9103 \
             --rounds 7 --out bench/server-ab.json || rc=$?
+          verdict=$(jq -r .verdict bench/server-ab.json 2>/dev/null || echo none)
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          [ "$verdict" = none ] && exit "$((rc == 0 ? 1 : rc))"
           {
             echo "### RustFS ${OLD:0:10} (old) vs ${NEW:0:10} (new), 7 rounds, best round each"
             echo
             jq -r .table bench/server-ab.json
             echo
-            echo "Verdict: **$(jq -r .verdict bench/server-ab.json)** (no server-bound metric worse beyond its margin)."
+            echo "Verdict: **$verdict** (no server-bound metric worse beyond its margin)."
           } | tee -a "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/ab.md"
           [ "$rc" = 0 ] && echo "pass=true" >> "$GITHUB_OUTPUT"
           exit "$rc"
@@ -132,11 +139,11 @@ jobs:
           if-no-files-found: ignore
 
       - name: Remember the failure
-        if: failure() && steps.ab.outcome == 'failure'
+        if: failure() && steps.ab.outputs.verdict == 'fail'
         run: mkdir -p ~/ab-fail && cp "$RUNNER_TEMP/ab.md" ~/ab-fail/ 2>/dev/null || true
 
       - name: Save the failure marker
-        if: failure() && steps.ab.outcome == 'failure'
+        if: failure() && steps.ab.outputs.verdict == 'fail'
         uses: actions/cache/save@v4
         with:
           path: ~/ab-fail
