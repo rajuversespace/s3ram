@@ -5,6 +5,7 @@
 
     uv run bench/release.py 0.2.0 [--rounds 3] [--endpoint http://127.0.0.1:9102]
     uv run bench/release.py --ram-only     # re-measure the real-RAM yardstick, re-render RELEASES.md
+    uv run bench/release.py --remeasure    # re-run every release with today's harness (like with like)
 
 1. Checks: cargo fmt --check, cargo clippy -D warnings, cargo test (live endpoint).
 2. Builds the benchmark harness against the working tree (B) and against the last release tag (A);
@@ -87,10 +88,52 @@ def next_codename() -> str:
     return free[0]
 
 
+def version_key(tag: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in tag.removeprefix("rust-v").split("."))
+
+
+def release_tags() -> list[str]:
+    return sorted(sh("git", "tag", "--list", "rust-v*", cwd=REPO).split(), key=version_key)
+
+
+def remeasure(rounds: int, endpoint: str) -> None:
+    """Re-run every release with today's harness, interleaved, plus real RAM in the same session,
+    so the tables compare like with like. Each release keeps its at-release numbers too."""
+    tags = release_tags()
+    harness_rev = sh("git", "rev-parse", "--short", "HEAD", cwd=REPO).strip()
+    scratch = Path(tempfile.mkdtemp(prefix="s3ram-remeasure-"))
+    try:
+        bins = {}
+        for tag in tags:
+            sh("git", "worktree", "add", "--quiet", "--detach", str(scratch / tag), tag, cwd=REPO)
+            bins[tag] = build_harness(scratch / tag / RUST.name, scratch / f"target-{tag}")
+            print(f"   built {tag}")
+        runs: dict[str, list[dict[str, float]]] = {t: [] for t in tags}
+        for i in range(rounds):
+            for tag in tags:
+                runs[tag].append(run(bins[tag], endpoint))
+            print(f"   round {i + 1}/{rounds} done")
+        measure_ram(bins[tags[-1]])
+    finally:
+        for tag in tags:
+            subprocess.run(["git", "worktree", "remove", "--force", str(scratch / tag)], check=False, cwd=REPO, capture_output=True)
+        shutil.rmtree(scratch, ignore_errors=True)
+    today = datetime.date.today().isoformat()
+    for tag in tags:
+        f = RELEASES / f"{tag.removeprefix('rust-v')}.json"
+        record = json.loads(f.read_text())
+        record["remeasured"] = {
+            "date": today,
+            "harness": harness_rev,
+            "metrics": {k: statistics.median(r[k] for r in runs[tag]) for k, *_ in METRICS},
+        }
+        f.write_text(json.dumps(record, indent=2) + "\n")
+    render_releases()
+
+
 def last_release() -> str | None:
-    tags = sh("git", "tag", "--list", "rust-v*", cwd=REPO).split()
-    key = lambda t: tuple(int(x) for x in t.removeprefix("rust-v").split("."))
-    return max(tags, key=key) if tags else None
+    tags = release_tags()
+    return tags[-1] if tags else None
 
 
 def build_harness(lib_root: Path, target: Path) -> Path:
@@ -120,8 +163,15 @@ def times_ram(value: float, ram: float, higher: bool) -> str:
     return f"{ratio:,.0f}x" if ratio >= 10 else f"{ratio:.1f}x"
 
 
+def shown(record: dict) -> dict[str, float]:
+    """The numbers the tables show: the latest same-harness re-measure, else the at-release run."""
+    return record.get("remeasured", {}).get("metrics") or record["metrics"]
+
+
 def label(record: dict) -> str:
-    return f"{record['version']} *{record['codename']}*" if record.get("codename") else record["version"]
+    mark = " †" if "remeasured" in record else ""
+    name = f"{record['version']} *{record['codename']}*" if record.get("codename") else record["version"]
+    return name + mark
 
 
 def render_releases() -> None:
@@ -135,6 +185,8 @@ def render_releases() -> None:
         "release on the same server, no metric is worse beyond its tolerance and at least one is better.",
         "Arrows: higher or lower is better. Setup: local single-node RustFS (release, one data dir on a",
         "RAM disk, syncs off), loopback, Apple M5 Max; 256 MiB RAM, 1 MiB pages, 64 cached pages.",
+        "Rows marked † were re-measured together with today's harness (`release.py --remeasure`), so they",
+        "compare like with like; the numbers from release day stay in each `bench/releases/<version>.json`.",
         "",
         head,
         sep,
@@ -144,7 +196,7 @@ def render_releases() -> None:
     if ram:
         lines.append(f"| **real RAM** | {ram['date']} | " + " | ".join(f"**{ram['metrics'][k]:.2f}**" for k, *_ in METRICS) + " |")
     for r in rows:
-        lines.append(f"| {label(r)} | {r['date']} | " + " | ".join(f"{r['metrics'][k]:.2f}" for k, *_ in METRICS) + " |")
+        lines.append(f"| {label(r)} | {r['date']} | " + " | ".join(f"{shown(r)[k]:.2f}" for k, *_ in METRICS) + " |")
     if ram:
         lines += [
             "",
@@ -157,14 +209,17 @@ def render_releases() -> None:
             "|" + "---|" * (len(METRICS) + 1),
         ]
         for r in rows:
-            lines.append(
-                f"| {label(r)} | " + " | ".join(times_ram(r["metrics"][k], ram["metrics"][k], hi) for k, _, hi, _ in METRICS) + " |"
-            )
+            lines.append(f"| {label(r)} | " + " | ".join(times_ram(shown(r)[k], ram["metrics"][k], hi) for k, _, hi, _ in METRICS) + " |")
     lines += ["", "Each release's head-to-head numbers against its base are in `bench/releases/<version>.json`.", ""]
     (RUST / "RELEASES.md").write_text("\n".join(lines))
 
 
 def main() -> int:
+    if sys.argv[1] == "--remeasure":
+        print(f"re-measuring {len(release_tags())} releases with the current harness")
+        remeasure(int(opt("--rounds", "3")), opt("--endpoint", "http://127.0.0.1:9102"))
+        print((RUST / "RELEASES.md").read_text())
+        return 0
     if sys.argv[1] == "--ram-only":
         scratch = Path(tempfile.mkdtemp(prefix="s3ram-ram-"))
         try:

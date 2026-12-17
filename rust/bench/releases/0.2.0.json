@@ -69,5 +69,20 @@
       "change_pct": 2180.2,
       "status": "better"
     }
+  },
+  "remeasured": {
+    "date": "2026-12-17",
+    "harness": "dbc3eef",
+    "metrics": {
+      "seq_write": 701.4613085847847,
+      "cold_seq_read": 2446.8329484637147,
+      "cold_4k_p50": 427.167,
+      "cold_4k_p99": 545.458,
+      "mixed_4k": 457.1813335,
+      "hot_read_1b": 13.222771,
+      "hot_write_1b": 5.2005,
+      "hot_copy_1mib": 68.90644740319051,
+      "evict_write_p50": 45.166000000000004
+    }
   }
 }
