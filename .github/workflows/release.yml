@@ -1,7 +1,7 @@
 name: Release
 
-# The speed gate (rust/bench/release.py) runs locally against a GetPart server and tags the
-# release only if it passes the QA rule. This workflow publishes the tagged release: it re-runs
+# The speed gate (rust/bench/release.py) runs in the Release gate workflow; a release is tagged
+# only after it passes the QA rule. This workflow publishes the tagged release: it re-runs
 # the checks on the tagged commit and turns the committed metrics into the GitHub Release page.
 
 on:

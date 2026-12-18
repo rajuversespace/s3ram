@@ -1,0 +1,77 @@
+name: Release gate
+
+# Cuts a release on GitHub Actions, never on a laptop: builds RustFS, runs
+# `release.py X.Y.Z` (the QA rule against every release, plus the RAM baseline) and, on pass,
+# pushes branch release/vX.Y.Z with the release record. Open a pull request from that branch;
+# after it merges, `release.py --tag X.Y.Z` on main tags it and the tag push publishes it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, X.Y.Z"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  S3RAM_ENDPOINT: http://127.0.0.1:9102
+
+defaults:
+  run:
+    # bash -eo pipefail: a failing command piped into tee must fail the step.
+    shell: bash
+
+jobs:
+  gate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be X.Y.Z"; exit 1; }
+          if git ls-remote --exit-code origin "refs/heads/release/v$VERSION" >/dev/null; then
+            echo "branch release/v$VERSION already exists"; exit 1
+          fi
+
+      - name: RustFS pin (the one in metrics.yml, kept current by the RustFS bump workflow)
+        id: pin
+        run: |
+          for k in RUSTFS_REPO RUSTFS_SHA; do
+            v=$(sed -n "s/^  $k: *\([^ #]*\).*/\1/p" .github/workflows/metrics.yml)
+            [ -n "$v" ] || { echo "$k not found in metrics.yml"; exit 1; }
+            echo "$k=$v" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: RustFS (pinned commit, built once per commit, data on tmpfs)
+        uses: ./.github/actions/rustfs
+        with:
+          repo: ${{ steps.pin.outputs.RUSTFS_REPO }}
+          sha: ${{ steps.pin.outputs.RUSTFS_SHA }}
+          port: "9102"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Release gate
+        working-directory: rust
+        env:
+          VERSION: ${{ inputs.version }}
+        run: uv run -q bench/release.py "$VERSION" --rounds 7 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Push release branch
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          git push origin "release/v$VERSION"
+          echo "Pushed release/v$VERSION: open a pull request from it." | tee -a "$GITHUB_STEP_SUMMARY"

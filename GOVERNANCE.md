@@ -58,10 +58,11 @@ too, lands through a pull request with the required checks green.
   noise.
 - Bug fixes need a regression test that fails without the fix. No earlier test is weakened,
   skipped or deleted.
-- Releases are cut with `uv run bench/release.py X.Y.Z`, which applies the same rule against every
-  earlier release, gives the release the next sci-fi codename and commits it on a `release/vX.Y.Z`
-  branch. After that pull request is merged, `release.py --tag X.Y.Z` tags it on `main`, and pushing
-  the tag publishes the GitHub Release.
+- Releases are cut on GitHub Actions, never on a laptop: run the **Release gate** workflow on
+  `main` with the version. It runs `release.py X.Y.Z` (the same rule against every earlier release),
+  gives the release the next sci-fi codename and pushes it on a `release/vX.Y.Z` branch. After that
+  pull request is merged, `release.py --tag X.Y.Z` tags it on `main`, and pushing the tag publishes
+  the GitHub Release.
 
 ## Changing these rules
 
