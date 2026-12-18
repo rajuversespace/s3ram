@@ -1,6 +1,6 @@
 [package]
 name = "s3ram"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Paged RAM backed by an unfinished S3 multipart upload (UploadPart writes, GetPart reads)"
 license = "MIT OR Apache-2.0"
