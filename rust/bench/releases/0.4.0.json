@@ -1,0 +1,137 @@
+{
+  "version": "0.4.0",
+  "codename": "Event Horizon 2.95",
+  "date": "2026-12-18",
+  "base": "rust-v0.3.0",
+  "metrics": {
+    "seq_write": 630.5314262207568,
+    "cold_seq_read": 1170.3573107270042,
+    "cold_4k_p50": 840.577,
+    "cold_4k_p99": 1098.906,
+    "mixed_4k": 1022.6723705,
+    "hot_read_1b": 44.2808825,
+    "hot_write_1b": 28.0691005,
+    "hot_copy_1mib": 26.147025233276647,
+    "evict_write_p50": 38.587999999999994
+  },
+  "ram": {
+    "cold_4k_p50": 1.042,
+    "cold_4k_p99": 1.573,
+    "cold_seq_read": 13330.440211231238,
+    "evict_write_p50": 0.16,
+    "hot_copy_1mib": 23.95078838790976,
+    "hot_read_1b": 17.2993505,
+    "hot_write_1b": 6.66742,
+    "mixed_4k": 0.8721245,
+    "seq_write": 2446.283367890431
+  },
+  "vs_all": {
+    "seq_write": {
+      "best_old": 628.9290561637087,
+      "new": 630.5314262207568,
+      "change_pct": 0.3,
+      "status": "same",
+      "best_old_release": "rust-v0.2.0",
+      "margin_pct": 5
+    },
+    "cold_seq_read": {
+      "best_old": 1059.8589234207257,
+      "new": 1170.3573107270042,
+      "change_pct": 10.4,
+      "status": "better",
+      "best_old_release": "rust-v0.2.0",
+      "margin_pct": 5
+    },
+    "cold_4k_p50": {
+      "best_old": 826.2560000000001,
+      "new": 840.577,
+      "change_pct": -1.7,
+      "status": "same",
+      "best_old_release": "rust-v0.2.0",
+      "margin_pct": 5
+    },
+    "cold_4k_p99": {
+      "best_old": 1071.966,
+      "new": 1098.906,
+      "change_pct": -2.5,
+      "status": "same",
+      "best_old_release": "rust-v0.3.0",
+      "margin_pct": 15
+    },
+    "mixed_4k": {
+      "best_old": 1015.0038669999999,
+      "new": 1022.6723705,
+      "change_pct": -0.7,
+      "status": "same",
+      "best_old_release": "rust-v0.3.0",
+      "margin_pct": 5
+    },
+    "hot_read_1b": {
+      "best_old": 43.783867,
+      "new": 44.2808825,
+      "change_pct": -1.1,
+      "status": "same",
+      "best_old_release": "rust-v0.3.0",
+      "margin_pct": 5
+    },
+    "hot_write_1b": {
+      "best_old": 27.548816,
+      "new": 28.0691005,
+      "change_pct": -1.9,
+      "status": "same",
+      "best_old_release": "rust-v0.3.0",
+      "margin_pct": 5
+    },
+    "hot_copy_1mib": {
+      "best_old": 26.702591407456424,
+      "new": 26.147025233276647,
+      "change_pct": -2.1,
+      "status": "same",
+      "best_old_release": "rust-v0.2.0",
+      "margin_pct": 5
+    },
+    "evict_write_p50": {
+      "best_old": 38.547999999999995,
+      "new": 38.587999999999994,
+      "change_pct": -0.1,
+      "status": "same",
+      "best_old_release": "rust-v0.3.0",
+      "margin_pct": 5
+    }
+  },
+  "old_releases": {
+    "rust-v0.1.0": {
+      "seq_write": 626.4207347671012,
+      "cold_seq_read": 1042.846246452342,
+      "cold_4k_p50": 838.5880000000001,
+      "cold_4k_p99": 1133.5990000000002,
+      "mixed_4k": 1166.6457320000002,
+      "hot_read_1b": 44.2175025,
+      "hot_write_1b": 38.414335,
+      "hot_copy_1mib": 25.455892635923878,
+      "evict_write_p50": 2689.393
+    },
+    "rust-v0.2.0": {
+      "seq_write": 628.9290561637087,
+      "cold_seq_read": 1059.8589234207257,
+      "cold_4k_p50": 826.2560000000001,
+      "cold_4k_p99": 1191.1560000000002,
+      "mixed_4k": 1046.154034,
+      "hot_read_1b": 44.701918,
+      "hot_write_1b": 28.255587,
+      "hot_copy_1mib": 26.702591407456424,
+      "evict_write_p50": 113.872
+    },
+    "rust-v0.3.0": {
+      "seq_write": 627.1274978840388,
+      "cold_seq_read": 1045.5548492887006,
+      "cold_4k_p50": 832.495,
+      "cold_4k_p99": 1071.966,
+      "mixed_4k": 1015.0038669999999,
+      "hot_read_1b": 43.783867,
+      "hot_write_1b": 27.548816,
+      "hot_copy_1mib": 25.695371853225534,
+      "evict_write_p50": 38.547999999999995
+    }
+  }
+}
