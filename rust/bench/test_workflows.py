@@ -24,5 +24,15 @@ class WorkflowShellTest(unittest.TestCase):
                     self.assertEqual(line.strip(), "shell: bash", f"{f.name}: {line.strip()}")
 
 
+class RustfsPinTest(unittest.TestCase):
+    def test_only_metrics_yml_pins_rustfs(self) -> None:
+        # The RustFS bump workflow rewrites the pin in metrics.yml only; a second copy would go stale.
+        for f in sorted(WORKFLOWS.glob("*.yml")):
+            if f.name == "metrics.yml":
+                continue
+            for line in f.read_text().splitlines():
+                self.assertFalse(line.strip().startswith("RUSTFS_SHA:"), f"{f.name} pins RustFS: read it from metrics.yml")
+
+
 if __name__ == "__main__":
     unittest.main()
