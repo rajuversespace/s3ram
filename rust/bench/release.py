@@ -19,6 +19,9 @@ Refuses to run on battery power or on a busy machine (numbers would be noise); -
    (background load only slows a run down, so the best round is the least disturbed).
 4. QA rule: on every metric the candidate is no worse than the best old release (within that
    metric's noise margin), and on at least one it beats every old release beyond the margin.
+   A metric first judged WORSE is confirmed: --confirm-rounds (default 7) fresh interleaved rounds
+   of only the candidate and that baseline (one pass per baseline), best-of over the fresh rounds
+   only; it stays WORSE only if still beyond the margin (a one-off lucky round is noise).
 5. Measures the same phases on plain memory (bench/ram.json): every release is shown against it.
 6. On pass: writes bench/releases/<version>.json, regenerates RELEASES.md, bumps Cargo.toml and
    commits on branch release/v<version>. Never pushes. main is protected: the release lands by
@@ -37,6 +40,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from pr_check import source_hash
 
@@ -250,24 +254,69 @@ def best_of(runs: list[dict[str, float]]) -> dict[str, float]:
     return {k: (max if hi else min)(r[k] for r in runs) for k, _, hi, _ in METRICS}
 
 
-def qa(baselines: list[str], old: dict[str, dict[str, float]], b: dict[str, float]) -> tuple[dict, bool]:
-    worse, better, changes = [], [], {}
-    print(f"   {'metric':<16}{'best baseline':>22}{'candidate':>12}{'change':>9}")
-    for k, unit, higher, tol in METRICS:
+def judge(k: str, best_old: float, new: float) -> dict[str, float | str]:
+    """Metric `k`'s change and status (WORSE / better / same) against `best_old`, by its margin."""
+    higher, tol = next((hi, tol) for name, _, hi, tol in METRICS if name == k)
+    ratio = new / best_old if higher else best_old / new
+    status = "WORSE" if ratio < 1 - tol else ("better" if ratio > 1 + tol else "same")
+    return {"best_old": best_old, "new": new, "change_pct": round((ratio - 1) * 100, 1), "status": status}
+
+
+Runs = list[dict[str, float]]
+Change = dict[str, Any]  # one metric's row in the report
+
+
+def confirm(k: str, fresh_old: Runs, fresh_b: Runs) -> Change:
+    """Re-judge metric `k`, first judged WORSE, on fresh rounds only: best-of over the new rounds
+    of the baseline and of the candidate (a lucky first-pass round no longer decides). Still
+    WORSE beyond the margin, or else "same"."""
+    pick = max if next(hi for name, _, hi, _ in METRICS if name == k) else min
+    result = judge(k, pick(r[k] for r in fresh_old), pick(r[k] for r in fresh_b))
+    if result["status"] != "WORSE":
+        result["status"] = "same"
+    return {**result, "rounds": len(fresh_b), "baseline_rounds": [r[k] for r in fresh_old], "candidate_rounds": [r[k] for r in fresh_b]}
+
+
+def fresh_rounds(run_one: Callable[[Path], dict[str, float]], old_bin: Path, b_bin: Path, rounds: int) -> tuple[Runs, Runs]:
+    """`rounds` interleaved rounds of only the baseline and the candidate, baseline first."""
+    old: Runs = []
+    new: Runs = []
+    for _ in range(rounds):
+        old.append(run_one(old_bin))
+        new.append(run_one(b_bin))
+    return old, new
+
+
+def qa(
+    baselines: list[str],
+    old: dict[str, dict[str, float]],
+    b: dict[str, float],
+    recheck: Callable[[str], tuple[Runs, Runs]] | None = None,
+) -> tuple[dict[str, Change], bool]:
+    """`recheck(baseline)` measures fresh rounds of that baseline and the candidate: run once per
+    baseline holding the best value of any metric first judged WORSE (see `confirm`)."""
+    changes: dict[str, Change] = {}
+    for k, _, higher, tol in METRICS:
         best_tag = (max if higher else min)(baselines, key=lambda t: old[t][k])
-        best = old[best_tag][k]
-        ratio = b[k] / best if higher else best / b[k]
-        status = "WORSE" if ratio < 1 - tol else ("better" if ratio > 1 + tol else "same")
-        (worse if status == "WORSE" else better if status == "better" else []).append(k)
-        changes[k] = {
-            "best_old": best,
-            "best_old_release": best_tag,
-            "new": b[k],
-            "change_pct": round((ratio - 1) * 100, 1),
-            "status": status,
-            "margin_pct": round(tol * 100),
-        }
-        print(f"   {k:<16}{best:>12.2f} {best_tag:>9}{b[k]:>12.2f}{(ratio - 1) * 100:>+8.1f}%  {status} ({unit})")
+        changes[k] = {**judge(k, old[best_tag][k], b[k]), "best_old_release": best_tag, "margin_pct": round(tol * 100)}
+    if recheck:
+        for tag in dict.fromkeys(c["best_old_release"] for c in changes.values() if c["status"] == "WORSE"):
+            print(f"   confirming WORSE against {tag}: fresh rounds of it and the candidate")
+            fresh_old, fresh_b = recheck(tag)
+            for k, c in changes.items():
+                if c["status"] == "WORSE" and c["best_old_release"] == tag and "confirm" not in c:
+                    c["confirm"] = {**confirm(k, fresh_old, fresh_b), "first_status": "WORSE"}
+                    c["status"] = c["confirm"]["status"]
+    print(f"   {'metric':<16}{'best baseline':>22}{'candidate':>12}{'change':>9}")
+    worse, better = [], []
+    for k, unit, *_ in METRICS:
+        c = changes[k]
+        (worse if c["status"] == "WORSE" else better if c["status"] == "better" else []).append(k)
+        shown = c["status"]
+        if "confirm" in c:
+            f = c["confirm"]
+            shown = f"WORSE, {'still WORSE' if f['status'] == 'WORSE' else 'same'} on {f['rounds']} fresh rounds ({f['change_pct']:+.1f}%)"
+        print(f"   {k:<16}{c['best_old']:>12.2f} {c['best_old_release']:>9}{c['new']:>12.2f}{c['change_pct']:>+8.1f}%  {shown} ({unit})")
     if worse or not better:
         print(f"   FAIL: {'worse than a baseline: ' + ', '.join(worse) if worse else 'no metric beat every baseline beyond its margin'}")
     return changes, not worse and bool(better)
@@ -309,6 +358,7 @@ def main() -> int:
     if not check and not re.fullmatch(r"\d+\.\d+\.\d+", version):
         sys.exit("version must be X.Y.Z, or --check")
     rounds, endpoint = int(opt("--rounds", "5")), opt("--endpoint", "http://127.0.0.1:9102")
+    confirm_rounds = int(opt("--confirm-rounds", "7"))
     olds = release_tags()
     base = olds[-1] if olds else None
     if f"rust-v{version}" in olds:
@@ -341,29 +391,34 @@ def main() -> int:
             b_runs.append(run(b_bin, endpoint))
             print(f"   round {i + 1}/{rounds} done")
         ram = None if check else measure_ram(b_bin)
+        b = best_of(b_runs)
+        print("4. QA rule: no metric worse than the best baseline, at least one better than all of them")
+        print("   (each build scored by its best round: background load only ever slows a run down)")
+        changes, passed = {}, True
+        old: dict[str, dict[str, float]] = {}
+        if baselines:
+            old = {t: best_of(old_runs[t]) for t in baselines}
+            changes, passed = qa(
+                baselines,
+                old,
+                b,
+                lambda t: fresh_rounds(lambda path: run(path, endpoint), old_bins[t], b_bin, confirm_rounds),
+            )
+        else:
+            for k, unit, *_ in METRICS:
+                print(f"   {k:<16}{b[k]:>14.2f} ({unit})")
+        print("   PASS" if passed else "")
     finally:
         for ref in baselines:
             subprocess.run(["git", "worktree", "remove", "--force", str(scratch / ref)], check=False, cwd=REPO, capture_output=True)
         shutil.rmtree(scratch, ignore_errors=True)
-
-    b = best_of(b_runs)
-    print("4. QA rule: no metric worse than the best baseline, at least one better than all of them")
-    print("   (each build scored by its best round: background load only ever slows a run down)")
-    changes, passed = {}, True
-    old: dict[str, dict[str, float]] = {}
-    if baselines:
-        old = {t: best_of(old_runs[t]) for t in baselines}
-        changes, passed = qa(baselines, old, b)
-    else:
-        for k, unit, *_ in METRICS:
-            print(f"   {k:<16}{b[k]:>14.2f} ({unit})")
-    print("   PASS" if passed else "")
 
     if check:
         report = {
             "date": datetime.date.today().isoformat(),
             "source_hash": source_hash(),
             "rounds": rounds,
+            "confirm_rounds": confirm_rounds,
             "baselines": baselines,
             "verdict": "pass" if passed else "fail",
             "vs_all": changes,

@@ -13,6 +13,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 RUST = Path(__file__).resolve().parents[1]
 REPORT = RUST / "bench" / "pr-check.json"
@@ -27,6 +28,14 @@ def source_hash() -> str:
     return h.hexdigest()
 
 
+def confirmed(c: dict[str, Any]) -> str:
+    """Both verdicts of a metric first judged WORSE and then re-measured, else nothing."""
+    f = c.get("confirm")
+    if not f:
+        return ""
+    return f" (confirmed: first WORSE {c['change_pct']:+.1f}%, fresh {f['rounds']} rounds {f['change_pct']:+.1f}%)"
+
+
 def main() -> int:
     if not REPORT.exists():
         print("FAIL: rust/src changed but rust/bench/pr-check.json is missing.")
@@ -39,7 +48,9 @@ def main() -> int:
         return 1
     print(f"report: {r['date']}, {r['rounds']} rounds against {', '.join(r['baselines'])}")
     for k, c in r["vs_all"].items():
-        print(f"  {k:<16}{c['best_old']:>12.2f} ({c['best_old_release']}) -> {c['new']:>10.2f}  {c['change_pct']:+6.1f}%  {c['status']}")
+        print(
+            f"  {k:<16}{c['best_old']:>12.2f} ({c['best_old_release']}) -> {c['new']:>10.2f}  {c['change_pct']:+6.1f}%  {c['status']}{confirmed(c)}"
+        )
     if r["verdict"] != "pass":
         print("FAIL: the QA rule failed: no metric may be worse than the best baseline, one must beat all.")
         return 1
