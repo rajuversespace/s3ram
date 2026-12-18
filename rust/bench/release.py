@@ -19,9 +19,9 @@ Refuses to run on battery power or on a busy machine (numbers would be noise); -
    (background load only slows a run down, so the best round is the least disturbed).
 4. QA rule: on every metric the candidate is no worse than the best old release (within that
    metric's noise margin), and on at least one it beats every old release beyond the margin.
-   A metric first judged WORSE is confirmed: --confirm-rounds (default 7) more interleaved rounds
-   of only the candidate and that baseline, re-scored best-of over all their rounds; it stays
-   WORSE only if still beyond the margin (a one-off lucky baseline round is noise).
+   A metric first judged WORSE is confirmed: --confirm-rounds (default 7) fresh interleaved rounds
+   of only the candidate and that baseline (one pass per baseline), best-of over the fresh rounds
+   only; it stays WORSE only if still beyond the margin (a one-off lucky round is noise).
 5. Measures the same phases on plain memory (bench/ram.json): every release is shown against it.
 6. On pass: writes bench/releases/<version>.json, regenerates RELEASES.md, bumps Cargo.toml and
    commits on branch release/v<version>. Never pushes. main is protected: the release lands by
@@ -266,44 +266,57 @@ Runs = list[dict[str, float]]
 Change = dict[str, Any]  # one metric's row in the report
 
 
-def confirm(
-    k: str, b_runs: Runs, old_runs: Runs, one_round: Callable[[], tuple[dict[str, float], dict[str, float]]], rounds: int
-) -> Change:
-    """Re-measure a metric first judged WORSE: `rounds` more interleaved rounds of only the
-    baseline and the candidate (`one_round` runs both, baseline first), then re-score `k` best-of
-    over all their rounds, old and new. Still WORSE beyond the margin, or else "same"."""
-    extra = [one_round() for _ in range(rounds)]
-    old_all = old_runs + [o for o, _ in extra]
-    b_all = b_runs + [b for _, b in extra]
+def confirm(k: str, fresh_old: Runs, fresh_b: Runs) -> Change:
+    """Re-judge metric `k`, first judged WORSE, on fresh rounds only: best-of over the new rounds
+    of the baseline and of the candidate (a lucky first-pass round no longer decides). Still
+    WORSE beyond the margin, or else "same"."""
     pick = max if next(hi for name, _, hi, _ in METRICS if name == k) else min
-    result = judge(k, pick(r[k] for r in old_all), pick(r[k] for r in b_all))
+    result = judge(k, pick(r[k] for r in fresh_old), pick(r[k] for r in fresh_b))
     if result["status"] != "WORSE":
         result["status"] = "same"
-    return {**result, "rounds": rounds, "baseline_rounds": [o[k] for o, _ in extra], "candidate_rounds": [b[k] for _, b in extra]}
+    return {**result, "rounds": len(fresh_b), "baseline_rounds": [r[k] for r in fresh_old], "candidate_rounds": [r[k] for r in fresh_b]}
+
+
+def fresh_rounds(run_one: Callable[[Path], dict[str, float]], old_bin: Path, b_bin: Path, rounds: int) -> tuple[Runs, Runs]:
+    """`rounds` interleaved rounds of only the baseline and the candidate, baseline first."""
+    old: Runs = []
+    new: Runs = []
+    for _ in range(rounds):
+        old.append(run_one(old_bin))
+        new.append(run_one(b_bin))
+    return old, new
 
 
 def qa(
     baselines: list[str],
     old: dict[str, dict[str, float]],
     b: dict[str, float],
-    recheck: Callable[[str, str], Change] | None = None,
-) -> tuple[dict, bool]:
-    """`recheck(metric, baseline)` confirms a metric first judged WORSE (see `confirm`)."""
-    worse, better, changes = [], [], {}
-    print(f"   {'metric':<16}{'best baseline':>22}{'candidate':>12}{'change':>9}")
-    for k, unit, higher, tol in METRICS:
+    recheck: Callable[[str], tuple[Runs, Runs]] | None = None,
+) -> tuple[dict[str, Change], bool]:
+    """`recheck(baseline)` measures fresh rounds of that baseline and the candidate: run once per
+    baseline holding the best value of any metric first judged WORSE (see `confirm`)."""
+    changes: dict[str, Change] = {}
+    for k, _, higher, tol in METRICS:
         best_tag = (max if higher else min)(baselines, key=lambda t: old[t][k])
-        c: Change = {**judge(k, old[best_tag][k], b[k]), "best_old_release": best_tag, "margin_pct": round(tol * 100)}
-        shown = c["status"]
-        if c["status"] == "WORSE" and recheck:
-            first = {f: c[f] for f in ("best_old", "new", "change_pct", "status")}
-            print(f"   {k:<16}{c['best_old']:>12.2f} {best_tag:>9}{c['new']:>12.2f}{c['change_pct']:>+8.1f}%  WORSE: confirming")
-            confirmed = recheck(k, best_tag)
-            c.update({f: confirmed[f] for f in first}, confirm={**confirmed, "first": first})
-            shown = "WORSE (confirmed)" if c["status"] == "WORSE" else "same (confirmed)"
+        changes[k] = {**judge(k, old[best_tag][k], b[k]), "best_old_release": best_tag, "margin_pct": round(tol * 100)}
+    if recheck:
+        for tag in dict.fromkeys(c["best_old_release"] for c in changes.values() if c["status"] == "WORSE"):
+            print(f"   confirming WORSE against {tag}: fresh rounds of it and the candidate")
+            fresh_old, fresh_b = recheck(tag)
+            for k, c in changes.items():
+                if c["status"] == "WORSE" and c["best_old_release"] == tag and "confirm" not in c:
+                    c["confirm"] = {**confirm(k, fresh_old, fresh_b), "first_status": "WORSE"}
+                    c["status"] = c["confirm"]["status"]
+    print(f"   {'metric':<16}{'best baseline':>22}{'candidate':>12}{'change':>9}")
+    worse, better = [], []
+    for k, unit, *_ in METRICS:
+        c = changes[k]
         (worse if c["status"] == "WORSE" else better if c["status"] == "better" else []).append(k)
-        changes[k] = c
-        print(f"   {k:<16}{c['best_old']:>12.2f} {best_tag:>9}{c['new']:>12.2f}{c['change_pct']:>+8.1f}%  {shown} ({unit})")
+        shown = c["status"]
+        if "confirm" in c:
+            f = c["confirm"]
+            shown = f"WORSE, {'still WORSE' if f['status'] == 'WORSE' else 'same'} on {f['rounds']} fresh rounds ({f['change_pct']:+.1f}%)"
+        print(f"   {k:<16}{c['best_old']:>12.2f} {c['best_old_release']:>9}{c['new']:>12.2f}{c['change_pct']:>+8.1f}%  {shown} ({unit})")
     if worse or not better:
         print(f"   FAIL: {'worse than a baseline: ' + ', '.join(worse) if worse else 'no metric beat every baseline beyond its margin'}")
     return changes, not worse and bool(better)
@@ -389,7 +402,7 @@ def main() -> int:
                 baselines,
                 old,
                 b,
-                lambda k, t: confirm(k, b_runs, old_runs[t], lambda: (run(old_bins[t], endpoint), run(b_bin, endpoint)), confirm_rounds),
+                lambda t: fresh_rounds(lambda path: run(path, endpoint), old_bins[t], b_bin, confirm_rounds),
             )
         else:
             for k, unit, *_ in METRICS:
